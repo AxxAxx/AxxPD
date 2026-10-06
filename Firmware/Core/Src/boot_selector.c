@@ -102,6 +102,30 @@ extern UG_FONT FONT_arial_17X18[];
 #define MAX_PDOS  14U   /* 7 SPR + 7 EPR, generous upper bound */
 
 /**
+ * A budget-limited charger (e.g. a second sink sharing its power budget) may
+ * advertise degenerate APDOs with zeroed range/power (AVS 0.0-0.0V 0W).
+ * Those cannot be requested — hide them from the selection list.
+ * (Same predicate as UI_PdoUsable in ui.c.)
+ */
+static uint8_t pdo_usable(uint32_t pdo)
+{
+    if (pdo == 0U) return 0U;                 /* zero padding (EPR SPR gap) */
+    uint32_t type = (pdo >> 30U) & 0x3U;
+    uint32_t sub  = (pdo >> 28U) & 0x3U;
+    if (type == PDO_TYPE_APDO && sub == APDO_SUB_PPS) {
+        uint32_t max_mv = ((pdo >> 17U) & 0xFFU) * 100U;
+        uint32_t max_ma = ((pdo >> 0U) & 0x7FU) * 50U;
+        return (max_mv != 0U && max_ma != 0U) ? 1U : 0U;
+    }
+    if (type == PDO_TYPE_APDO && sub == APDO_SUB_AVS) {
+        uint32_t max_mv = ((pdo >> 17U) & 0x1FFU) * 100U;
+        uint32_t pdp_w  = pdo & 0xFFU;
+        return (max_mv != 0U && pdp_w != 0U) ? 1U : 0U;
+    }
+    return 1U;
+}
+
+/**
  * Fetch all available PDOs (SPR + EPR) into buf[MAX_PDOS]. Returns count.
  * Three-pass sort ensures a stable display order: Fixed first, then PPS, then AVS.
  * In EPR mode, source_caps already contains both SPR and EPR entries
@@ -114,19 +138,19 @@ static uint8_t fetch_all_pdos(uint32_t *buf)
     uint8_t n = 0;
     /* Pass 1: Fixed PDOs (type bits [31:30] == 0b00) */
     for (uint8_t i = 0; i < raw; i++) {
-        if (tmp[i] == 0U) continue;
+        if (!pdo_usable(tmp[i])) continue;
         if (((tmp[i] >> 30U) & 0x3U) == PDO_TYPE_FIXED) buf[n++] = tmp[i];
     }
     /* Pass 2: PPS APDOs (type 0b11, subtype [29:28] == 0b00) */
     for (uint8_t i = 0; i < raw; i++) {
-        if (tmp[i] == 0U) continue;
+        if (!pdo_usable(tmp[i])) continue;
         uint32_t t = (tmp[i] >> 30U) & 0x3U;
         uint32_t s = (tmp[i] >> 28U) & 0x3U;
         if (t == PDO_TYPE_APDO && s == APDO_SUB_PPS) buf[n++] = tmp[i];
     }
     /* Pass 3: AVS APDOs (type 0b11, subtype [29:28] == 0b01) — EPR only */
     for (uint8_t i = 0; i < raw; i++) {
-        if (tmp[i] == 0U) continue;
+        if (!pdo_usable(tmp[i])) continue;
         uint32_t t = (tmp[i] >> 30U) & 0x3U;
         uint32_t s = (tmp[i] >> 28U) & 0x3U;
         if (t == PDO_TYPE_APDO && s == APDO_SUB_AVS) buf[n++] = tmp[i];

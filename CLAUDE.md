@@ -74,6 +74,10 @@ charger, or a charger needing a power-cycle. It is NOT a cable or firmware fault
 after clearing the shared charger, the same cable gave full caps and 53/53. Do NOT add firmware
 that CC-resets on "missing EPR fixed PDOs" — a legitimately limited charger would loop (this
 was tried and reverted). Bench-power the AxxPD from a charger with no other devices attached.
+(2026-10-06: degenerate APDOs — zero voltage range or 0 W PDP — are now HIDDEN from the boot
+selector, PDO screen, PPS/AVS range calc and self-test plan (`UI_PdoUsable` in `ui.c`,
+`pdo_usable` in `boot_selector.c`); the Charger Info tool still shows them raw as the
+diagnostic clue that the charger is budget-limited. Built clean, NOT yet flashed.)
 
 ### The "unfindable layout-sensitive bug" was a BUILD-SYSTEM artifact — RESOLVED
 For days the new firmware appeared to fault-loop on boot, and "any code change (even a

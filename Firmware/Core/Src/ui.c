@@ -278,6 +278,28 @@ static uint8_t UI_GetFixedVoltages(uint32_t *out, uint8_t max_out)
     return n;
 }
 
+/** A budget-limited charger (e.g. a second sink sharing its power budget)
+ *  may advertise degenerate APDOs with zeroed range/power (AVS 0.0-0.0V 0W).
+ *  Those cannot be requested, so hide them from all selection lists and
+ *  range calculations. Charger Info still shows the raw set (diagnostic). */
+static uint8_t UI_PdoUsable(uint32_t pdo)
+{
+    if (pdo == 0U) return 0U;                 /* zero padding (EPR SPR gap) */
+    uint32_t type = (pdo >> 30U) & 0x3U;
+    uint32_t sub  = (pdo >> 28U) & 0x3U;
+    if (type == 3U && sub == 0U) {            /* SPR PPS */
+        uint32_t max_mv = ((pdo >> 17U) & 0xFFU) * 100U;
+        uint32_t max_ma = ((pdo >> 0U) & 0x7FU) * 50U;
+        return (max_mv != 0U && max_ma != 0U) ? 1U : 0U;
+    }
+    if (type == 3U && sub == 1U) {            /* EPR AVS */
+        uint32_t max_mv = ((pdo >> 17U) & 0x1FFU) * 100U;
+        uint32_t pdp_w  = pdo & 0xFFU;
+        return (max_mv != 0U && pdp_w != 0U) ? 1U : 0U;
+    }
+    return 1U;
+}
+
 /** Check if any programmable voltage APDO is available (PPS or AVS) —
  *  determines whether fine V adjust and continuous voltage range are
  *  available (vs fixed-PDO stepping). */
@@ -287,7 +309,7 @@ static uint8_t UI_HasPPS(void)
     uint8_t count = axxpd_get_src_pdos(pdos, 14);
     for (uint8_t i = 0; i < count; i++) {
         uint32_t pdo = pdos[i];
-        if (pdo == 0U) continue;
+        if (!UI_PdoUsable(pdo)) continue;
         uint32_t type = (pdo >> 30U) & 0x3U;
         uint32_t sub  = (pdo >> 28U) & 0x3U;
         /* PPS (sub=0) or EPR AVS (sub=1) */
@@ -306,7 +328,7 @@ static void UI_GetPPSRange(uint32_t *min_mv, uint32_t *max_mv)
     uint8_t count = axxpd_get_src_pdos(pdos, 14);
     for (uint8_t i = 0; i < count; i++) {
         uint32_t pdo = pdos[i];
-        if (pdo == 0U) continue;
+        if (!UI_PdoUsable(pdo)) continue;
         uint32_t type = (pdo >> 30U) & 0x3U;
         uint32_t sub  = (pdo >> 28U) & 0x3U;
         if (type == 3U && sub == 0U) {
@@ -675,16 +697,18 @@ static void UI_DrawPDOs(float ntc_temp, uint8_t output_on)
     uint32_t raw[14], pdos[14];
     uint8_t raw_cnt = axxpd_get_src_pdos(raw, 14);
     uint8_t count = 0;
-    /* Sort PDOs into display order: Fixed, PPS, AVS — three passes over raw */
+    /* Sort PDOs into display order: Fixed, PPS, AVS — three passes over raw.
+     * Unusable (degenerate) PDOs are hidden; must match the SEL-handler sort
+     * and UI_ActivePdoDisplayIndex so rows map to the right source_caps slot. */
     for (uint8_t f = 0; f < raw_cnt; f++) {
-        if (raw[f] != 0U && ((raw[f] >> 30U) & 0x3U) == 0U) pdos[count++] = raw[f];
+        if (UI_PdoUsable(raw[f]) && ((raw[f] >> 30U) & 0x3U) == 0U) pdos[count++] = raw[f];
     }
     for (uint8_t f = 0; f < raw_cnt; f++) {
-        if (raw[f] != 0U && ((raw[f] >> 30U) & 0x3U) == 3U && ((raw[f] >> 28U) & 0x3U) == 0U)
+        if (UI_PdoUsable(raw[f]) && ((raw[f] >> 30U) & 0x3U) == 3U && ((raw[f] >> 28U) & 0x3U) == 0U)
             pdos[count++] = raw[f];
     }
     for (uint8_t f = 0; f < raw_cnt; f++) {
-        if (raw[f] != 0U && ((raw[f] >> 30U) & 0x3U) == 3U && ((raw[f] >> 28U) & 0x3U) == 1U)
+        if (UI_PdoUsable(raw[f]) && ((raw[f] >> 30U) & 0x3U) == 3U && ((raw[f] >> 28U) & 0x3U) == 1U)
             pdos[count++] = raw[f];
     }
     uint8_t row_h = 20;
@@ -1376,7 +1400,7 @@ static uint8_t UI_ActivePdoDisplayIndex(void)
     uint8_t disp = 0;
     for (uint8_t pass = 0; pass < 3U; pass++) {
         for (uint8_t f = 0; f < rn; f++) {
-            if (raw[f] == 0U) continue;
+            if (!UI_PdoUsable(raw[f])) continue;
             uint32_t type = (raw[f] >> 30U) & 0x3U;
             uint32_t sub  = (raw[f] >> 28U) & 0x3U;
             uint8_t in_pass = (pass == 0U) ? (type == 0U)
@@ -1744,7 +1768,7 @@ void UI_HandleButton(ButtonEvent_t event)
         /* --- PDO screen: INC/DEC scroll the list, SEL_LONG requests the PDO --- */
         if (current_screen == UI_SCREEN_PDOS) {
             uint32_t tmp[14]; uint8_t cnt = axxpd_get_src_pdos(tmp, 14);
-            uint8_t total = 0; for (uint8_t f=0; f<cnt; f++) { if (tmp[f]!=0U) total++; }
+            uint8_t total = 0; for (uint8_t f=0; f<cnt; f++) { if (UI_PdoUsable(tmp[f])) total++; }
             switch (event) {
             case BTN_DEC_PRESS: case BTN_DEC_REPEAT:
                 if (pdo_cursor > 0) pdo_cursor--;
@@ -1758,9 +1782,9 @@ void UI_HandleButton(ButtonEvent_t event)
                  * in source_caps and use position-based request. */
                 uint32_t raw[14], sorted[14];
                 uint8_t rn = axxpd_get_src_pdos(raw, 14), sn = 0;
-                for (uint8_t f=0;f<rn;f++) if (raw[f]!=0U && ((raw[f]>>30)&3)==0) sorted[sn++]=raw[f];
-                for (uint8_t f=0;f<rn;f++) if (raw[f]!=0U && ((raw[f]>>30)&3)==3 && ((raw[f]>>28)&3)==0) sorted[sn++]=raw[f];
-                for (uint8_t f=0;f<rn;f++) if (raw[f]!=0U && ((raw[f]>>30)&3)==3 && ((raw[f]>>28)&3)==1) sorted[sn++]=raw[f];
+                for (uint8_t f=0;f<rn;f++) if (UI_PdoUsable(raw[f]) && ((raw[f]>>30)&3)==0) sorted[sn++]=raw[f];
+                for (uint8_t f=0;f<rn;f++) if (UI_PdoUsable(raw[f]) && ((raw[f]>>30)&3)==3 && ((raw[f]>>28)&3)==0) sorted[sn++]=raw[f];
+                for (uint8_t f=0;f<rn;f++) if (UI_PdoUsable(raw[f]) && ((raw[f]>>30)&3)==3 && ((raw[f]>>28)&3)==1) sorted[sn++]=raw[f];
                 if (pdo_cursor < sn) {
                     uint32_t target_pdo = sorted[pdo_cursor];
                     /* Find 1-based position in raw source_caps */
@@ -2154,7 +2178,7 @@ static void UI_SelftestTick(INA228_Reading_t *reading)
 
         for (uint8_t i = 0; i < cnt; i++) {
             uint32_t pdo = raw[i];
-            if (pdo == 0U) continue;
+            if (!UI_PdoUsable(pdo)) continue;   /* skip padding + degenerate APDOs */
             uint32_t type = (pdo >> 30U) & 0x3U;
             uint8_t  pos  = (uint8_t)(i + 1U);
             char lbl[26];
