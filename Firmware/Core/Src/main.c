@@ -92,12 +92,22 @@ volatile uint8_t  g_usb_initialized = 0;
 static volatile uint8_t  ocp_retry_count   = 0;    /* retries attempted so far */
 static volatile uint32_t ocp_retry_tick    = 0;    /* tick when last OCP trip occurred */
 static volatile uint8_t  ocp_retry_pending = 0;    /* 1 = waiting to re-enable output */
-#define OCP_RETRY_DELAY_MS    200U   /* settle time after a trip before re-enable */
-#define OCP_RETRY_SUPPRESS_MS 500U   /* fault-suppression window after re-enable */
+/* Retuned 2026-10-09 (was DELAY 200 / SUPPRESS 500, enable window 1000): a
+ * hardware-latched LTC4368 FLT inside a suppression window is only DISCOVERED
+ * when the window closes, so long windows delayed each retry until the load
+ * had drained the output caps — the dead-short check then read the decayed
+ * voltage and mis-latched capacitive/converter loads as shorts, eating the
+ * retry budget. Short, EQUAL windows (enable == retry suppress, see
+ * Output_Enable) give evenly spaced attempts, resume from the held cap
+ * voltage, and keep the dead-short check reading a live value. On a true
+ * short the attempts land ~150ms apart; die cooling between 250us trip
+ * events is complete well within that. */
+#define OCP_RETRY_DELAY_MS    30U    /* settle time after a trip before re-enable */
+#define OCP_RETRY_SUPPRESS_MS 100U   /* fault-suppression window after re-enable */
 /* A retry only counts as "recovered" (and resets the counter) if the output
  * survived well past one full retry cycle (delay + suppression) without
  * re-tripping.  This MUST exceed OCP_RETRY_DELAY_MS + OCP_RETRY_SUPPRESS_MS:
- * on a sustained short the next trip lands ~700ms after the previous one (right
+ * on a sustained short the next trip lands ~150ms after the previous one (right
  * when suppression lifts), so a shorter window would reset the counter every
  * cycle and retry into the short forever instead of latching off. */
 #define OCP_RETRY_RESET_MS    1500U
@@ -2001,7 +2011,11 @@ static void MX_GPIO_Init(void)
  * Switched from TIM15 CH1N PWM to plain GPIO for reliable bringup.
  * ---------------------------------------------------------------------------*/
 void Output_Enable(void) {
-    g_fault_suppress_until = HAL_GetTick() + 1000U;  /* 1 s inrush window */
+    /* Inrush window — kept EQUAL to OCP_RETRY_SUPPRESS_MS so the first retry
+     * gap matches the later ones (retuned 2026-10-09, was 1000U; a latched FLT
+     * is only discovered when this closes, see OCP retry comments). PDO
+     * transitions keep their own longer windows (axxpd_main/cli). */
+    g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
     g_hw_fault = 0;
     g_fault_source = FAULT_NONE;
     ocp_retry_count = 0;
