@@ -11,7 +11,21 @@ to `reboot` first.
 
 ---
 
-## CURRENT STATUS — read this first (2026-08-29)
+## CURRENT STATUS — read this first (2026-10-09)
+
+**OCP retry retuned to fast equal-spaced windows (`e7d77b2`, flashed + verified via SWD):**
+`OCP_RETRY_DELAY_MS` 200→30, `OCP_RETRY_SUPPRESS_MS` 500→100, and `Output_Enable()`'s inrush
+window 1000ms→`OCP_RETRY_SUPPRESS_MS` (equal windows = evenly spaced retry attempts ~150ms
+apart). Rationale: a hardware-latched LTC4368 FLT is only *discovered* when the suppression
+window closes, so the old long windows let the load drain the output caps before each retry —
+the dead-short check then read decayed voltage and mis-latched converter loads as shorts.
+Found while investigating an EX-6007PoE switch that cannot be powered at 20 V: its DC-DC
+start-up surge (~5-6.5 A) lands mid-soft-start and trips the LTC4368 7.35 A breaker every
+attempt — **firmware retry pacing cannot fix that load class** (verified by experiment, branch
+`exp-fast-retry`); needs a faster gate ramp (CGATE) or higher breaker threshold on a future
+board spin. PDO-transition suppression windows (axxpd_main/cli, 2 s) unchanged.
+
+## PRIOR STATUS (2026-08-29)
 
 **UI/display polish (2026-08-29, flashed + verified via SWD):** all tool screens
 (Charger info, Self-test) now use the standard black background with a pinned yellow
