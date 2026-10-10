@@ -11,7 +11,21 @@ to `reboot` first.
 
 ---
 
-## CURRENT STATUS — read this first (2026-10-09)
+## CURRENT STATUS — read this first (2026-10-10)
+
+**⚠ THE BENCH UNIT'S HARDWARE DIVERGES FROM THE SCHEMATIC (2026-10-10 rework, EX-6007 fix):**
+(1) C11 (LTC4368 gate cap) 3.3nF → **1nF** — output slew ~6.4 → ~20 kV/s so converter-input
+loads reach 20 V before their start-up surge; **the fitted 1nF is a 25 V part (AxxSolder stock)
+on a node that sits at VBUS+9 V → NO EPR/48 V operation on this unit** until a 100 V 1nF
+(e.g. GRM1555C2A102JA01) is fitted. (2) Second 6.8 mΩ paralleled on R5 → **3.4 mΩ**, LTC4368
+breaker 7.35 → **14.7 A** (EX-6007PoE start surge >7.35 A even at full 20 V — verified: VBUS
+held, fault said OCP (LTC4368)). Matching INA228 cal (0.0034f, Imax 10 A) is on branch
+**`shunt-3m4`** (`1aaf498`) — **until that is flashed, the device reads current 2× high.**
+Result: EX-6007PoE (previously impossible) now starts at 20 V; surge ~6 A rides through.
+Rev-1.4 punch list: C11 1nF/100 V, shunt decision (3.4 mΩ vs 5 mΩ/10 A), INA310 R36/R37
+rescale to keep ~13 A absolute trip.
+
+## STATUS 2026-10-09
 
 **OCP retry retuned to fast equal-spaced windows (`e7d77b2`, flashed + verified via SWD):**
 `OCP_RETRY_DELAY_MS` 200→30, `OCP_RETRY_SUPPRESS_MS` 500→100, and `Output_Enable()`'s inrush
