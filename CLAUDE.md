@@ -15,9 +15,10 @@ to `reboot` first.
 
 **⚠ THE BENCH UNIT'S HARDWARE DIVERGES FROM THE SCHEMATIC (2026-10-10 rework, EX-6007 fix):**
 (1) C11 (LTC4368 gate cap) 3.3nF → **1nF** — output slew ~6.4 → ~20 kV/s so converter-input
-loads reach 20 V before their start-up surge; **the fitted 1nF is a 25 V part (AxxSolder stock)
-on a node that sits at VBUS+9 V → NO EPR/48 V operation on this unit** until a 100 V 1nF
-(e.g. GRM1555C2A102JA01) is fitted. (2) Second 6.8 mΩ paralleled on R5 → **3.4 mΩ**, LTC4368
+loads reach 20 V before their start-up surge; **the fitted 1nF is a Samsung CL10B102KB8NNNC
+(X7R, 50 V) on a node that sits at VBUS+9 V DC (~57 V at 48 V EPR) → contracts ≤28 V are OK,
+NO 48 V on this unit** until a 100 V 1nF (e.g. GRM1555C2A102JA01) is fitted; X7R bias derating
+makes the effective C ~0.8 nF (slew slightly faster than the 1 nF model — measured fine). (2) Second 6.8 mΩ paralleled on R5 → **3.4 mΩ**, LTC4368
 breaker 7.35 → **14.7 A** (EX-6007PoE start surge >7.35 A even at full 20 V — verified: VBUS
 held, fault said OCP (LTC4368)). Matching INA228 cal (0.0034f, Imax 10 A) is on branch
 **`shunt-3m4`** (`1aaf498`) — **until that is flashed, the device reads current 2× high.**
