@@ -2244,7 +2244,7 @@ static bool try_shortcut(char* line) {
 
         // If INA228 found, do full init + read
         if (mfg_id == 0x5449) {
-            ret = INA228_Init(&g_ina, &hi2c3, 0.0068f, 6.0f);
+            ret = INA228_Init(&g_ina, &hi2c3, 0.0034f, 10.0f);  /* [shunt-3m4] keep in sync with main.c */
             snprintf(b, sizeof(b), "INA228_Init: %s\r\n", ret==HAL_OK?"OK":"FAIL");
             out(b);
             if (ret == HAL_OK) {

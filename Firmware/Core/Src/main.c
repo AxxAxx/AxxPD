@@ -503,7 +503,13 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   /* --- Settings (load before OVP/OCP so values are available) --- */
-  INA228_Init(&g_ina, &hi2c3, 0.0068f, 6.0f);  /* 6.8 mΩ shunt (G4 board) */
+  /* [shunt-3m4 branch] Second 6.8 mΩ paralleled on R5 => 3.4 mΩ: raises the
+   * LTC4368 breaker from 7.35 A to 14.7 A so converter-input loads whose
+   * start-up surge peaks ~8 A (EX-6007PoE at 20 V) can start. INA228 cal must
+   * match the physical shunt — do NOT flash this on a stock 6.8 mΩ board
+   * (currents would read 2x). Imax raised 6->10 A for the surge readings.
+   * Keep in sync with the re-init in cli.cpp (ina diag command). */
+  INA228_Init(&g_ina, &hi2c3, 0.0034f, 10.0f);  /* 3.4 mΩ (2x 6.8 parallel) */
   Settings_Init();
 
   g_usb_initialized = 1;
