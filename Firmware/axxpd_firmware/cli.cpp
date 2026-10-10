@@ -37,6 +37,7 @@ extern "C" {
 #include "stm32g4xx_ll_ucpd.h"
 #include "main.h"   /* BLEED_CTRL pin — selftest tracks VBUS down-steps */
 #include "bl_layout.h"  /* BL_REQ_ADDR / BL_REQ_MAGIC — fwup bootloader mailbox */
+#include "board_config.h"  /* AXXPD_SHUNT_OHMS / AXXPD_IMAX_A — single source of truth */
 
 #include <cstdio>
 #include <cstring>
@@ -2249,7 +2250,7 @@ static bool try_shortcut(char* line) {
 
         // If INA228 found, do full init + read
         if (mfg_id == 0x5449) {
-            ret = INA228_Init(&g_ina, &hi2c3, 0.0068f, 6.0f);
+            ret = INA228_Init(&g_ina, &hi2c3, AXXPD_SHUNT_OHMS, AXXPD_IMAX_A);  /* board_config.h */
             snprintf(b, sizeof(b), "INA228_Init: %s\r\n", ret==HAL_OK?"OK":"FAIL");
             out(b);
             if (ret == HAL_OK) {

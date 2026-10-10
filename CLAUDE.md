@@ -11,27 +11,60 @@ to `reboot` first.
 
 ---
 
-## CURRENT STATUS — read this first (2026-09-18)
+## CURRENT STATUS — read this first (2026-10-10, branch `rev1_4_ready`)
 
-**Protection redesign (rev 1.4) — firmware on branch `hardware_1_4` (commit `58fbc1c`),
-reviewed but NOT hardware-tested; NOT pushed.** The output now switches off far faster on a
-hard short. A discrete **INA310 fast-trip tier** (an analog current comparator on the existing
-6.8 mΩ shunt) clamps the MOSFET gate in ~1 µs at ~13 A, on top of the existing LTC4368 breaker —
-fast enough to keep the cable-side let-through under the charger's own short-circuit protection,
-so a dead short no longer resets the whole unit (the current LTC4368-only board measured ~250 µs
-to cut a near-short). Firmware adds: fault `FAULT_INA310` (13) — display "OCP (fast trip)",
-CLI `INA310_FASTTRIP`, `fasttrips=` in `protect status`; new signals PA0 = INA310_ALERT (EXTI)
-and PA2 = INA310_RST (driven LOW = transparent mode); **verify-before-latch** (the ISR only
-records the event — the hardware clamp already acted — and the main loop re-reads INA228: ≥8 A
-escalates to the fault/retry path, an ESD glitch rides through); and a **dV-progress adaptive
-OCP retry** (a large capacitive load charges across many soft-start retries while a genuine dead
-short latches in ~2). Builds clean (app 204 KB / 86 %); firmware version still v1.1.0 (bump when
-finalized). The rev-1.4 PCB is being ordered — **nothing on the new tier is hardware-proven yet**;
-the gating test is a 0 Ω short at 48 V across a charger fleet. **Do NOT run CubeMX regen** on the
-`.ioc` (it is divergent and hand-maintained: PA0/PA2/PA1/SHDN). Full detail:
-`AxxPD_dev/Documentation/HANDOVER_rev1_4_protection_2026-09-15.md` (private dev repo).
+**This branch = `hardware_1_4` (INA310 tier + dV-progress) merged with `shunt-3m4` (3.4 mΩ cal,
+fast retry windows) + the INA310 converted from transparent to LATCH mode.** It is the firmware
+intended for the rev-1.4 PCB after its pre-test rework (see ECO below). Board config (shunt value,
+INA310 fitted) lives in `Core/Inc/board_config.h` — build with `AXXPD_HW_REV14 0` for the old
+bench unit (no INA310; PA0 EXTI stays disabled).
 
-## CURRENT STATUS (2026-08-29)
+**Protection architecture (2026-10-10 revision, after adversarial design review):** the INA310
+now runs in **latch mode** (PA2 = INA310_RST driven HIGH; pulsed LOW to clear before each retry
+re-arm and at Output_Enable). Rationale: with the shunt halved to 3.4 mΩ, the LTC4368 breaker
+threshold (50 mV = 14.7 A typ, 11.8–17.6 A over tolerance) sits ABOVE the INA310 trip
+(44.9 mV = 13.2 A). A transparent (non-latching) clamp below a latching breaker can chatter into
+a dead short forever (the breaker never sees 50 mV long enough to latch) — seconds of linear FET
+dissipation. In latch mode the 1 µs clamp IS the breaker: one bounded cut per attempt, held off,
+firmware retries with dV-progress (capacitive loads climb the ladder; shorts latch in 2–3).
+Verify-before-latch and the glitch counters are REMOVED (transparent-mode concepts); an ESD
+transient now costs one ~150 ms output blink (auto-recovered) instead of invisible ride-through.
+Ladder: INA228 fw OCP ≤6 A (ms) → INA310 13.2 A (~1 µs, latch, retry policy) → LTC4368 14.7 A
+(~250 µs, latch, backstop) + OVP/RCP. Faults: `FAULT_INA310` (13) displays "OCP (fast trip)".
+**Nothing on the INA310 tier is hardware-proven yet** — gating test: 0 Ω short at 48 V with an
+input-side current probe. **Do NOT run CubeMX regen** on the `.ioc` (hand-maintained:
+PA0/PA2/PA1/SHDN). Handover: `AxxPD_dev/Documentation/HANDOVER_rev1_4_protection_2026-09-15.md`
+(describes the superseded transparent-mode design — this file + git log is current).
+
+**⚠ THE BENCH UNIT'S HARDWARE DIVERGES FROM THE SCHEMATIC (2026-10-10 rework, EX-6007 fix):**
+(1) C11 (LTC4368 gate cap) 3.3nF → **1nF** — output slew ~6.4 → ~20 kV/s so converter-input
+loads reach 20 V before their start-up surge; **the fitted 1nF is a Samsung CL10B102KB8NNNC
+(X7R, 50 V) on a node that sits at VBUS+9 V DC (~57 V at 48 V EPR) → contracts ≤28 V are OK,
+NO 48 V on this unit** until a 100 V 1nF (e.g. GRM1555C2A102JA01) is fitted; X7R bias derating
+makes the effective C ~0.8 nF (slew slightly faster than the 1 nF model — measured fine). (2) Second 6.8 mΩ paralleled on R5 → **3.4 mΩ**, LTC4368
+breaker 7.35 → **14.7 A** (EX-6007PoE start surge >7.35 A even at full 20 V — verified: VBUS
+held, fault said OCP (LTC4368)). Matching INA228 cal (0.0034f, Imax 10 A) is on branch
+**`shunt-3m4`** (`1aaf498`) — **until that is flashed, the device reads current 2× high.**
+Result: EX-6007PoE (previously impossible) now starts at 20 V; surge ~6 A rides through.
+**Rev-1.4 PCB pre-test ECO (decided 2026-10-10):** C11 → 1 nF 100 V C0G (GRM1555C2A102JA01);
+R5 → 3.4 mΩ (2nd 6.8 mΩ WSL25126L800FEA18 in parallel, symmetric Kelvin); **swap R36 ↔ R37**
+(→ 10.2 k top / 20.5 k bottom = INA310 trip 13.2 A on 3.4 mΩ); firmware = this branch.
+
+## STATUS 2026-10-09
+
+**OCP retry retuned to fast equal-spaced windows (`e7d77b2`, flashed + verified via SWD):**
+`OCP_RETRY_DELAY_MS` 200→30, `OCP_RETRY_SUPPRESS_MS` 500→100, and `Output_Enable()`'s inrush
+window 1000ms→`OCP_RETRY_SUPPRESS_MS` (equal windows = evenly spaced retry attempts ~150ms
+apart). Rationale: a hardware-latched LTC4368 FLT is only *discovered* when the suppression
+window closes, so the old long windows let the load drain the output caps before each retry —
+the dead-short check then read decayed voltage and mis-latched converter loads as shorts.
+Found while investigating an EX-6007PoE switch that cannot be powered at 20 V: its DC-DC
+start-up surge (~5-6.5 A) lands mid-soft-start and trips the LTC4368 7.35 A breaker every
+attempt — **firmware retry pacing cannot fix that load class** (verified by experiment, branch
+`exp-fast-retry`); needs a faster gate ramp (CGATE) or higher breaker threshold on a future
+board spin. PDO-transition suppression windows (axxpd_main/cli, 2 s) unchanged.
+
+## PRIOR STATUS (2026-08-29)
 
 **UI/display polish (2026-08-29, flashed + verified via SWD):** all tool screens
 (Charger info, Self-test) now use the standard black background with a pinned yellow

@@ -19,6 +19,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "usb_device.h"
+#include "board_config.h"   /* per-board hardware config: shunt value, INA310 fitted */
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -92,34 +93,44 @@ volatile uint8_t  g_usb_initialized = 0;
 static volatile uint8_t  ocp_retry_count   = 0;    /* retries attempted so far */
 static volatile uint32_t ocp_retry_tick    = 0;    /* tick when last OCP trip occurred */
 static volatile uint8_t  ocp_retry_pending = 0;    /* 1 = waiting to re-enable output */
-#define OCP_RETRY_DELAY_MS    200U   /* settle time after a trip before re-enable */
-#define OCP_RETRY_SUPPRESS_MS 500U   /* fault-suppression window after re-enable */
+/* Retuned 2026-10-09 (was DELAY 200 / SUPPRESS 500, enable window 1000): a
+ * hardware-latched LTC4368 FLT inside a suppression window is only DISCOVERED
+ * when the window closes, so long windows delayed each retry until the load
+ * had drained the output caps — the dead-short check then read the decayed
+ * voltage and mis-latched capacitive/converter loads as shorts, eating the
+ * retry budget. Short, EQUAL windows (enable == retry suppress, see
+ * Output_Enable) give evenly spaced attempts, resume from the held cap
+ * voltage, and keep the dead-short check reading a live value. On a true
+ * short the attempts land ~150ms apart; die cooling between 250us trip
+ * events is complete well within that. */
+#define OCP_RETRY_DELAY_MS    30U    /* settle time after a trip before re-enable */
+#define OCP_RETRY_SUPPRESS_MS 100U   /* fault-suppression window after re-enable */
 /* A retry only counts as "recovered" (and resets the counter) if the output
  * survived well past one full retry cycle (delay + suppression) without
  * re-tripping.  This MUST exceed OCP_RETRY_DELAY_MS + OCP_RETRY_SUPPRESS_MS:
- * on a sustained short the next trip lands ~700ms after the previous one (right
+ * on a sustained short the next trip lands ~150ms after the previous one (right
  * when suppression lifts), so a shorter window would reset the counter every
  * cycle and retry into the short forever instead of latching off. */
 #define OCP_RETRY_RESET_MS    1500U
 
-/* --- INA310 fast-trip tier (hardware rev 1.4) ---------------------------------
- * The INA310 comparator + BJT gate clamp cut the pass FETs in ~1 us on a >13.3 A
- * fast overcurrent, autonomously (no MCU action needed). It runs in transparent
- * mode (INA310_RST driven LOW), so a transient (ESD glitch) self-clears with no
- * output interruption. A genuine sustained short is caught and held off by the
- * LTC4368 breaker (RETRY=GND latch) via its own FLT->EXTI->ocp_handle_trip path.
- * The INA310 ALERT (PA0, rising edge) only NOTIFIES the MCU so it can (a) log the
- * event and (b) verify-before-latch: read the INA228 after the trip and treat a
- * still-live output with normal current as a harmless glitch to ride through,
- * while escalating repeated trips to a real fault. Never cut the output directly
- * from the ALERT path — the hardware already did whatever was needed. */
-static volatile uint8_t  g_ina310_trip_pending = 0;  /* ALERT edge seen, awaiting verify */
+/* --- INA310 fast-trip tier (hardware rev 1.4, LATCH mode since 2026-10-10) ----
+ * The INA310 comparator + BJT gate clamp cut the pass FETs in ~1 us on a >13.2 A
+ * overcurrent, autonomously. It runs in LATCH mode (INA310_RST = PA2 driven
+ * HIGH): CMPOUT stays asserted and the gate stays clamped until firmware pulses
+ * RST low. This makes the 1 us tier the PRIMARY breaker.
+ *
+ * Why latch and not transparent (design review 2026-10-10): with the 3.4 mΩ
+ * shunt the LTC4368 breaker threshold (50 mV = 14.7 A) sits ABOVE the INA310
+ * trip (44.9 mV = 13.2 A). A transparent clamp below a latching breaker would
+ * bang-bang into a dead short forever — the LTC4368 never sees 50 mV for its
+ * ~250 us filter, nothing in hardware latches, and the FETs sit in repeated
+ * linear-mode pulses at full VBUS. Latch mode turns every trip into ONE bounded
+ * ~1 us cut, held off until the normal OCP retry policy (with dV-progress)
+ * decides to re-arm — identical recovery semantics to an LTC4368 FLT latch.
+ * The transparent-mode verify-before-latch / glitch-counter logic is gone with
+ * it; the cost is that an ESD-class transient now causes one ~150 ms output
+ * blink (auto-recovered by the retry) instead of an invisible ride-through. */
 volatile uint32_t        g_ina310_trip_count   = 0;  /* lifetime fast-trip events (diag, CLI-visible) */
-static uint8_t  g_ina310_glitch_count = 0;           /* glitches in the current window */
-static uint32_t g_ina310_glitch_win_tick = 0;        /* start of the glitch window */
-#define INA310_GLITCH_WINDOW_MS 1000U   /* glitches counted within this window */
-#define INA310_GLITCH_ESCALATE  5U      /* this many glitches/window => real fault */
-#define INA310_VERIFY_OK_A      8.0f    /* current below this after a trip => glitch */
 
 /* --- dV-progress adaptive OCP retry (hardware rev 1.4) ------------------------
  * Replaces the pure "VOUT<1V => dead-short latch" heuristic with progress
@@ -312,6 +323,18 @@ static void MX_DAC1_Init(void);
 /* USER CODE BEGIN PFP */
 static void I2C3_BusRecover(void);
 static void ocp_handle_trip(uint8_t fault_source);  /* rev 1.4: called from EXTI + main loop */
+
+/* (rev 1.4 latch mode) Release the INA310's latched CMPOUT / gate clamp by
+ * pulsing RST low, then return to latch mode. Call ONLY while the output is
+ * held off by SHDN (retry re-arm, Output_Enable) — releasing the clamp is what
+ * re-permits conduction. No-op on pre-1.4 boards. */
+static inline void ina310_clear_latch(void) {
+#if AXXPD_HW_REV14
+    HAL_GPIO_WritePin(INA310_RST_GPIO_Port, INA310_RST_Pin, GPIO_PIN_RESET);
+    for (volatile uint32_t i = 0; i < 1000U; i++) { __NOP(); }  /* ~>10 us at 128 MHz */
+    HAL_GPIO_WritePin(INA310_RST_GPIO_Port, INA310_RST_Pin, GPIO_PIN_SET);
+#endif
+}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -534,7 +557,14 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   /* --- Settings (load before OVP/OCP so values are available) --- */
-  INA228_Init(&g_ina, &hi2c3, 0.0068f, 6.0f);  /* 6.8 mΩ shunt (G4 board) */
+  /* [shunt-3m4 branch] Second 6.8 mΩ paralleled on R5 => 3.4 mΩ: raises the
+   * LTC4368 breaker from 7.35 A to 14.7 A so converter-input loads whose
+   * start-up surge peaks ~8 A (EX-6007PoE at 20 V) can start. INA228 cal must
+   * match the physical shunt — do NOT flash this on a stock 6.8 mΩ board
+   * (currents would read 2x). Imax raised 6->10 A for the surge readings.
+   * Value comes from board_config.h — the single source of truth (also used by
+   * the cli.cpp diag re-init). */
+  INA228_Init(&g_ina, &hi2c3, AXXPD_SHUNT_OHMS, AXXPD_IMAX_A);
   Settings_Init();
 
   g_usb_initialized = 1;
@@ -1147,6 +1177,10 @@ int main(void)
           /* Slow I2C latch-clear and bleed-disable happen first, outside the
            * critical section (they must not run with IRQs masked). */
           INA228_ClearAlertLatch(&g_ina);
+          /* (rev 1.4 latch mode) Release the INA310 gate clamp before re-arming.
+           * Safe here: SHDN is still low, so the output stays off until the
+           * atomic re-arm below regardless of the clamp state. */
+          ina310_clear_latch();
           /* dV-progress (rev 1.4): the output is currently OFF but the caps hold
            * their charge (bleed still off), so this is a CLEAN VOUT read. If the
            * held voltage has climbed >= OCP_PROGRESS_MIN_V since the previous
@@ -1222,6 +1256,14 @@ int main(void)
                   INA228_ClearAlertLatch(&g_ina);  /* drop stale latched ALERT */
               } else if (HAL_GPIO_ReadPin(LTC4368_FLT_GPIO_Port, LTC4368_FLT_Pin) == GPIO_PIN_RESET) {
                   HAL_GPIO_EXTI_Callback(LTC4368_FLT_Pin);
+#if AXXPD_HW_REV14
+              } else if (HAL_GPIO_ReadPin(INA310_ALERT_GPIO_Port, INA310_ALERT_Pin) == GPIO_PIN_SET) {
+                  /* (latch mode) A trip inside the window means the output is
+                   * ALREADY hardware-off while g_output_enabled still reads 1 —
+                   * route it into the same retry policy as a live edge. No
+                   * clear-and-recheck here: the latched level IS the event. */
+                  HAL_GPIO_EXTI_Callback(INA310_ALERT_Pin);
+#endif
               } else if (HAL_GPIO_ReadPin(INA228_ALERT_GPIO_Port, INA228_ALERT_Pin) == GPIO_PIN_RESET) {
                   HAL_GPIO_EXTI_Callback(INA228_ALERT_Pin);
               }
@@ -1241,42 +1283,10 @@ int main(void)
           }
       }
 
-      /* INA310 fast-trip verify-before-latch (rev 1.4). The ALERT ISR only
-       * flagged that the hardware fast-clamp fired (~1 us, autonomous); decide
-       * here what it meant:
-       *  - If a real fault already took over (LTC4368 latched -> g_hw_fault, or a
-       *    retry is pending, or the output is already off), that path owns
-       *    recovery — just consume the flag.
-       *  - Else the output is still live: take a FRESH INA228 current reading.
-       *      * >= INA310_VERIFY_OK_A: a real fast overcurrent the slow tiers have
-       *        not latched yet — hand it to the OCP retry policy.
-       *      * below that: a harmless transient (ESD ground-bounce / fast di/dt)
-       *        that transparent-mode already rode through with no output cut.
-       *        Ride through, but if they recur too fast, escalate to a fault. */
-      if (g_ina310_trip_pending) {
-          g_ina310_trip_pending = 0;
-          if (!g_hw_fault && !ocp_retry_pending && g_output_enabled) {
-              float amps = 0.0f;
-              HAL_StatusTypeDef st = INA228_ReadCurrent(&g_ina, &amps);
-              uint8_t escalate = 0;
-              if (st == HAL_OK && amps >= INA310_VERIFY_OK_A) {
-                  escalate = 1;   /* real overcurrent still flowing */
-              } else {
-                  /* Transient — count it within a sliding window. */
-                  if ((int32_t)(now - g_ina310_glitch_win_tick) > (int32_t)INA310_GLITCH_WINDOW_MS) {
-                      g_ina310_glitch_win_tick = now;
-                      g_ina310_glitch_count = 0;
-                  }
-                  if (g_ina310_glitch_count < 255) g_ina310_glitch_count++;
-                  if (g_ina310_glitch_count >= INA310_GLITCH_ESCALATE) escalate = 1;
-              }
-              if (escalate && (int32_t)(g_fault_suppress_until - now) <= 0) {
-                  __disable_irq();
-                  if (g_output_enabled && !g_hw_fault) ocp_handle_trip(FAULT_INA310);
-                  __enable_irq();
-              }
-          }
-      }
+      /* (rev 1.4 latch mode) The transparent-mode verify-before-latch block that
+       * lived here is gone: an INA310 trip now latches in hardware and is handled
+       * like an LTC4368 FLT — live edges via HAL_GPIO_EXTI_Callback, edges lost
+       * inside a suppression window via the post-suppression poll above. */
 
       /* Button event processing.  Drain ALL queued events each pass —
        * consuming one per loop iteration delivered queued presses a full
@@ -2026,10 +2036,15 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level — LTC4368 SHDN low = output disabled at boot */
   HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(TFT_RESET_GPIO_Port, TFT_RESET_Pin, GPIO_PIN_RESET);
-  /* INA310 RESET low = transparent mode (rev 1.4). Set before HAL_GPIO_Init so
-   * the pin never momentarily selects latch mode. The IC's internal 2M pulldown
-   * already holds transparent until we drive it, so this is fail-safe. */
+#if AXXPD_HW_REV14
+  /* INA310 RESET (rev 1.4): HIGH = LATCH mode (2026-10-10 architecture — the
+   * INA310 is the primary breaker; see the fast-trip comment block up top).
+   * Boot LOW first (transparent) for one moment so any comparator state from
+   * the power ramp is cleared, then latch mode is selected right after
+   * HAL_GPIO_Init below. The IC's internal 2M pulldown holds transparent
+   * until we drive the pin, so the power-up default is fail-safe. */
   HAL_GPIO_WritePin(INA310_RST_GPIO_Port, INA310_RST_Pin, GPIO_PIN_RESET);
+#endif
 
   /*Configure GPIO pin : LTC4368_SHDN_Pin (PA1) — push-pull output for output switch */
   GPIO_InitStruct.Pin = LTC4368_SHDN_Pin;
@@ -2056,24 +2071,37 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(LTC4368_FLT_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : INA310_RST_Pin (PA2) — push-pull output, transparent mode (rev 1.4) */
+#if AXXPD_HW_REV14
+  /*Configure GPIO pin : INA310_RST_Pin (PA2) — push-pull output (rev 1.4) */
   GPIO_InitStruct.Pin = INA310_RST_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(INA310_RST_GPIO_Port, &GPIO_InitStruct);
+  /* Select LATCH mode (and stay there; cleared only by ina310_clear_latch()). */
+  HAL_GPIO_WritePin(INA310_RST_GPIO_Port, INA310_RST_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin : INA310_ALERT_Pin (PA0) — rising edge = fast overcurrent trip.
-   * Idles LOW (external pull), pulses HIGH on trip. No internal pull (external
-   * 10k pull-up + open-drain define the idle state; an internal pull would fight it). */
+   * Idles LOW (external pull), latches HIGH on trip (latch mode). No internal pull
+   * (external 10k pull-up + open-drain define the idle state). */
   GPIO_InitStruct.Pin = INA310_ALERT_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(INA310_ALERT_GPIO_Port, &GPIO_InitStruct);
+#else
+  /* Pre-1.4 board: PA0/PA2 are unconnected. PA0 must NOT be an EXTI source — a
+   * floating pin would fake overcurrent trips. Park both as inputs pulled low. */
+  GPIO_InitStruct.Pin = INA310_ALERT_Pin | INA310_RST_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+#endif
 
   /* Enable EXTI NVIC for all fault pins */
+#if AXXPD_HW_REV14
   HAL_NVIC_SetPriority(EXTI0_IRQn, 1, 0);       /* INA310_ALERT (PA0) fast OCP */
   HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+#endif
   HAL_NVIC_SetPriority(EXTI1_IRQn, 1, 0);       /* TPD4S480_FLT (PF1) */
   HAL_NVIC_EnableIRQ(EXTI1_IRQn);
   HAL_NVIC_SetPriority(EXTI3_IRQn, 1, 0);       /* LTC4368_FLT (PA3) */
@@ -2130,15 +2158,20 @@ static void MX_GPIO_Init(void)
  * Switched from TIM15 CH1N PWM to plain GPIO for reliable bringup.
  * ---------------------------------------------------------------------------*/
 void Output_Enable(void) {
-    g_fault_suppress_until = HAL_GetTick() + 1000U;  /* 1 s inrush window */
+    /* Inrush window — kept EQUAL to OCP_RETRY_SUPPRESS_MS so the first retry
+     * gap matches the later ones (retuned 2026-10-09, was 1000U; a latched FLT
+     * is only discovered when this closes, see OCP retry comments). PDO
+     * transitions keep their own longer windows (axxpd_main/cli). */
+    g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
     g_hw_fault = 0;
     g_fault_source = FAULT_NONE;
     ocp_retry_count = 0;
     ocp_retry_pending = 0;
     cc_low_since = 0;
     /* Fresh output-enable — clear rev 1.4 fast-trip / dV-progress state so a new
-     * session starts from a known baseline (no stale "cap charging" flag). */
-    g_ina310_trip_pending = 0;
+     * session starts from a known baseline (no stale "cap charging" flag), and
+     * release a possibly-latched INA310 clamp (SHDN is low until below). */
+    ina310_clear_latch();
     g_ocp_allow_extra = 0;
     g_ocp_retry_vout_prev = -1.0f;
     g_ocp_noprogress = 0;
@@ -2345,19 +2378,23 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     /* Suppress ALL faults during inrush/PDO transition window */
     if ((int32_t)(g_fault_suppress_until - HAL_GetTick()) > 0) return;
 
+#if AXXPD_HW_REV14
     if (GPIO_Pin == INA310_ALERT_Pin) {
-        /* INA310 fast-trip (rev 1.4): the hardware gate clamp already acted in
-         * ~1 us. Do NOT cut the output here — a real short is held off by the
-         * LTC4368 (its FLT edge runs the retry policy separately), and a glitch
-         * self-clears in transparent mode. Just record the event; the main loop
-         * verifies against the INA228 (verify-before-latch) and escalates only
-         * if trips repeat. Keep this ISR minimal so it can't starve UCPD. */
+        /* INA310 fast-trip, LATCH mode (rev 1.4): the hardware clamp cut the
+         * FETs in ~1 us and HOLDS them off (CMPOUT latched high) until firmware
+         * pulses RST. Handle exactly like an LTC4368 FLT latch: run the OCP
+         * retry policy (soft-start retries + dV-progress). The retry re-arm
+         * clears the INA310 latch before re-driving SHDN. Re-read the pin to
+         * reject noise edges (a real trip holds the pin high). */
+        if (HAL_GPIO_ReadPin(INA310_ALERT_GPIO_Port, INA310_ALERT_Pin) != GPIO_PIN_SET)
+            return;
         if (g_output_enabled && !g_hw_fault) {
-            g_ina310_trip_pending = 1;
             g_ina310_trip_count++;
+            ocp_handle_trip(FAULT_INA310);
         }
         return;
     }
+#endif
 
     if (GPIO_Pin == LTC4368_FLT_Pin) {
         /* Re-read pin to reject noise glitches */
