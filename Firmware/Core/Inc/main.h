@@ -159,15 +159,19 @@ void       Timer_Stop(void);
 #define LM5166_FGOOD_Pin GPIO_PIN_9
 #define LM5166_FGOOD_GPIO_Port GPIOB
 
-/* --- Hardware rev 1.4: INA310 fast-trip overcurrent tier --- */
-/* INA310 CMPOUT: open-drain, idles LOW, pulses HIGH on >13.3 A fast trip
- * (external 10k pull-up to 3.3V). Rising-edge EXTI notifies the MCU; the
- * hardware gate clamp acts autonomously in ~1 us regardless. */
+/* --- Hardware rev 1.4: INA310 fast-trip overcurrent tier (LATCH mode) --- */
+/* INA310 CMPOUT: idles LOW, goes HIGH on a >13.2 A trip (3.4 mΩ shunt, R36/R37
+ * swapped per ECO 2026-10-10) and STAYS high — latch mode. The hardware gate
+ * clamp cuts the FETs in ~1 us and holds them off until firmware pulses RST.
+ * Rising-edge EXTI notifies the MCU; because the level persists, the main loop
+ * also polls it (post-suppression poll + unconditional safety net). */
 #define INA310_ALERT_Pin GPIO_PIN_0
 #define INA310_ALERT_GPIO_Port GPIOA
-/* INA310 RESET/latch: HIGH = latch mode, LOW = transparent mode. Firmware
- * drives it LOW (transparent) so a glitch self-clears with no output cut;
- * a real short is held off by the LTC4368 latch (RETRY=GND) instead. */
+/* INA310 RESET: HIGH = latch mode (normal operation since 2026-10-10 — the
+ * INA310 is the PRIMARY breaker; see main.c fast-trip comment block for the
+ * ordering rationale vs the LTC4368's 50 mV threshold). Firmware pulses it
+ * LOW (ina310_clear_latch) before each retry re-arm / Output_Enable.
+ * Pre-1.4 boards (AXXPD_HW_REV14=0): both pins parked input pull-down. */
 #define INA310_RST_Pin GPIO_PIN_2
 #define INA310_RST_GPIO_Port GPIOA
 

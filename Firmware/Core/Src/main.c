@@ -1167,8 +1167,9 @@ int main(void)
           }
       }
 
-      /* OCP retry: after inrush trip, wait 200ms then re-enable output.
-       * If it trips again within 500ms, it's a real fault → latch off.
+      /* OCP retry: after a trip, wait OCP_RETRY_DELAY_MS then re-enable.
+       * A re-trip inside the next suppression window re-enters the policy via
+       * the post-suppression poll; retries exhaust per ocp_handle_trip.
        * We re-enable manually here instead of calling Output_Enable()
        * because Output_Enable() resets ocp_retry_count and the fault
        * suppression window — that would defeat the retry counter. */
@@ -1255,20 +1256,46 @@ int main(void)
                   post_suppress_rechecked = 1;
                   INA228_ClearAlertLatch(&g_ina);  /* drop stale latched ALERT */
               } else if (HAL_GPIO_ReadPin(LTC4368_FLT_GPIO_Port, LTC4368_FLT_Pin) == GPIO_PIN_RESET) {
+                  /* Thread-context trip dispatch races the fault EXTIs — run it
+                   * masked for the same atomicity a live edge gets. The handler
+                   * is GPIO/RAM only (no I2C), so masking here is safe. */
+                  __disable_irq();
                   HAL_GPIO_EXTI_Callback(LTC4368_FLT_Pin);
+                  __enable_irq();
 #if AXXPD_HW_REV14
               } else if (HAL_GPIO_ReadPin(INA310_ALERT_GPIO_Port, INA310_ALERT_Pin) == GPIO_PIN_SET) {
                   /* (latch mode) A trip inside the window means the output is
                    * ALREADY hardware-off while g_output_enabled still reads 1 —
                    * route it into the same retry policy as a live edge. No
                    * clear-and-recheck here: the latched level IS the event. */
+                  __disable_irq();
                   HAL_GPIO_EXTI_Callback(INA310_ALERT_Pin);
+                  __enable_irq();
 #endif
               } else if (HAL_GPIO_ReadPin(INA228_ALERT_GPIO_Port, INA228_ALERT_Pin) == GPIO_PIN_RESET) {
+                  __disable_irq();
                   HAL_GPIO_EXTI_Callback(INA228_ALERT_Pin);
+                  __enable_irq();
               }
           }
       }
+#if AXXPD_HW_REV14
+      /* Latch-mode safety net (review 2026-10-10 finding): the INA310 latch is a
+       * PERSISTENT LEVEL, not an edge. If a trip lands inside a suppression
+       * window and the main loop then stalls past the 200ms poll window above
+       * (I2C bus recovery, flash erase, LCD timeout), the edge is consumed, no
+       * new edge ever comes, and the output would sit hardware-dead while
+       * g_output_enabled reads 1 with no fault shown. Poll the level
+       * unconditionally outside suppression; the callback's own re-read and
+       * guards make this idempotent. */
+      if (g_output_enabled && !g_hw_fault &&
+          (int32_t)(g_fault_suppress_until - now) <= 0 &&
+          HAL_GPIO_ReadPin(INA310_ALERT_GPIO_Port, INA310_ALERT_Pin) == GPIO_PIN_SET) {
+          __disable_irq();
+          HAL_GPIO_EXTI_Callback(INA310_ALERT_Pin);
+          __enable_irq();
+      }
+#endif
       if (g_output_enabled && !g_hw_fault &&
           (int32_t)(g_fault_suppress_until - now) <= 0 &&
           (int32_t)(now - g_fault_suppress_until) < 200) {
@@ -2345,9 +2372,13 @@ static void ocp_handle_trip(uint8_t fault_source) {
          * own fresh reading (not the async g_ina_reading cache) keeps this
          * decision consistent with the progress logic. The g_ocp_noprogress guard
          * delays the latch by ~1-2 retries vs. the old immediate latch, which is
-         * safe on rev 1.4 because the INA310 clamps each retry's inrush in ~1 us,
-         * and it stops a large capacitive load (held VOUT starts low but climbs)
-         * from being mis-latched as a dead short. */
+         * safe on rev 1.4 because the INA310 cuts and holds off each retry's
+         * overcurrent in ~1 us (latch mode), and it stops a large capacitive
+         * load (held VOUT starts low but climbs) from being mis-latched as a
+         * dead short. KNOWN LIMIT (latch mode): a cap load big enough to hit
+         * 13.2 A during the ~20 kV/s soft-start (≳660 µF) gains only mV per
+         * 1 us attempt, never meets OCP_PROGRESS_MIN_V, and latches as a dead
+         * short — bring-up test + documented max-capacitance spec required. */
         allowed = 0;   /* force the latch branch below */
     }
 

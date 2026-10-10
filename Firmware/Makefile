@@ -36,6 +36,15 @@ C_DEFS = \
 -DSTM32G491xx \
 -DUSE_FULL_LL_DRIVER
 
+# Board selection (see Core/Inc/board_config.h). Default = rev-1.4 PCB.
+# Build for the pre-1.4 bench unit (no INA310 on PA0/PA2) with:
+#   make HW_REV14=0 all
+# Flashing a rev-1.4 (default) image on a pre-1.4 board leaves PA0 a floating
+# EXTI source -> spurious "OCP (fast trip)" faults. Always build per board.
+ifdef HW_REV14
+C_DEFS += -DAXXPD_HW_REV14=$(HW_REV14)
+endif
+
 # App-only defines: relocate the vector table to the app base (the app runs
 # behind the bootloader — see bootloader/bl_layout.h)
 APP_DEFS = -DUSER_VECT_TAB_ADDRESS -DVECT_TAB_OFFSET=0x00006000U

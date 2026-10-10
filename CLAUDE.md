@@ -16,8 +16,13 @@ to `reboot` first.
 **This branch = `hardware_1_4` (INA310 tier + dV-progress) merged with `shunt-3m4` (3.4 mΩ cal,
 fast retry windows) + the INA310 converted from transparent to LATCH mode.** It is the firmware
 intended for the rev-1.4 PCB after its pre-test rework (see ECO below). Board config (shunt value,
-INA310 fitted) lives in `Core/Inc/board_config.h` — build with `AXXPD_HW_REV14 0` for the old
-bench unit (no INA310; PA0 EXTI stays disabled).
+INA310 fitted) lives in `Core/Inc/board_config.h`; select per board at build time:
+`make all` = rev 1.4 (default), **`make HW_REV14=0 all` = pre-1.4 bench unit** (no INA310; a
+rev-1.4 image on the old board leaves PA0 a floating EXTI → spurious "OCP (fast trip)" faults).
+**Known limit of latch mode (from the 2026-10-10 review):** a capacitive load ≳660 µF draws
+>13.2 A during the ~20 kV/s soft-start, gains only mV per ~1 µs latched attempt, and dead-short
+latches after 2-3 retries (transparent mode's accidental bang-bang charging is gone). Bring-up
+must measure the real max-C (test 470 µF / 1 mF / 2.2 mF) and the spec sheet must state it.
 
 **Protection architecture (2026-10-10 revision, after adversarial design review):** the INA310
 now runs in **latch mode** (PA2 = INA310_RST driven HIGH; pulsed LOW to clear before each retry
