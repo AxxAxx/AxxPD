@@ -158,6 +158,24 @@ seq run                 # execute the sequence
 
 When streaming is enabled, lines prefixed with `#S` are emitted at the configured rate. See [Data Stream Format](#data-stream-format) for the field layout.
 
+### PD Message Trace
+
+| Command | Description |
+|---------|-------------|
+| `pdtrace on` | Enable live PD protocol tracing (resets counters, flushes the ring) |
+| `pdtrace off` | Disable tracing |
+| `pdtrace` | Query status: `PDTRACE <ON\|OFF> captured=<n> lost=<n> dropped=<n>` (does **not** toggle) |
+
+When enabled, every sent/received PD message (except GoodCRC) is emitted as an unsolicited line:
+
+```
+#PD <t_ms> <RX|TX> <SOP|SOPP> <hdr> <NAME> <ndo>[ <do0>]    e.g. #PD 43267 TX SOP 2889 EPR_Request 2 3144B12C
+#PD <t_ms> <RX|TX> HARDRESET                                 (hard reset signaling)
+#PD <t_ms> OVF <n>                                           (trace ring overflowed, n messages lost)
+```
+
+`t_ms` = device ms since boot, `hdr` = raw 16-bit PD header (hex), `NAME` = decoded message type, `ndo` = data-object count, `do0` = first data object (hex; for extended messages its low 16 bits are the extended header). `SOPP` marks SOP' (cable) traffic. Capture covers SOP + SOP' RX, all TX including cable-emulation VDM replies, and hard resets in both directions. Tracing is default-off, is **not** persisted, and auto-disables when the host closes the CDC port (DTR drop), so scripted tools never see `#PD` chatter. Messages are captured in a 32-entry ISR-safe ring and drained at up to 4 lines per main-loop pass; `lost` counts ring overwrites, `dropped` counts lines abandoned on a stalled host. The web dashboard's **PD Trace** panel displays these lines and annotates the chart with negotiation markers (Request/Accept/PS_RDY, EPR entry, hard resets, contract changes).
+
 ### Diagnostics
 
 | Command | Description |

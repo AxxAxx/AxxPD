@@ -11,7 +11,29 @@ to `reboot` first.
 
 ---
 
-## CURRENT STATUS — read this first (2026-10-10, branch `rev1_4_ready`)
+## STATUS 2026-10-11 — PD message trace (branch `pd-trace`, off `rev1_4_ready`)
+
+**New feature, FLASHED + verified on the bench unit (17/17 live checks):** `pdtrace on|off`
+streams every PD message (except GoodCRC) as `#PD <t_ms> <RX|TX> <SOP|SOPP> <hdr> <NAME>
+<ndo>[ <do0>]` lines (+ `HARDRESET`/`OVF` variants); full format in
+`Documentation/AxxPD_Command_Reference.md`. Architecture: 32-entry PRIMASK-guarded ring fed
+from the UCPD ISR (RX tap AFTER the GoodCRC fast path), `req_transmit()` (tap after the last
+abort path — no phantom TX lines), cable-emu VDM TX and both hard-reset paths; drained in
+`cli_poll()` ≤4 lines/pass via `CDC_Transmit_Blocking(..,20)` hooked into the shared
+`s_cdc_tx_stalls` watchdog (wedged host ⇒ 2 ms probes, lines drop + count, PD timing safe).
+Default OFF, not persisted, **auto-disables on DTR drop** (`CDC_HostDtr()` accessor in
+usbd_cdc_if.c USER CODE block) so Python tools never see `#PD` chatter. Dashboard v1.1:
+PD Trace collapsible panel (enable toggle + clear, 400-row cap, textContent-only) and chart
+markers (REQ/ACC/REJ/RDY/EPR/EREQ/SRST/HRST/ALRT + contract `#EVT` markers incl. red LOST on
+CONTRACT NONE) interpolated onto the time axis by host arrival time. Files:
+`ucpd_driver.h/.cpp`, `cli.cpp`, `usbd_cdc_if.c/h`, `Tools/AxxPD_Dashboard.html`. Both make
+configs build clean (app 207080 B ≈ 88 % of 230 KB). Self-test after flash: 50/53 — the 3
+fails are all "28 V measures 23.09 V" and reproduce IDENTICALLY on the pre-feature binary
+(A/B tested 2026-10-11): a bench charger/cable condition, NOT a firmware regression —
+re-test 28 V after replugging the charger alone. Not browser-tested: the dashboard panel was
+verified headless (node vm harness, 15/15 against live-captured lines); eyes-on check pending.
+
+## CURRENT STATUS (2026-10-10, branch `rev1_4_ready`)
 
 **This branch = `hardware_1_4` (INA310 tier + dV-progress) merged with `shunt-3m4` (3.4 mΩ cal,
 fast retry windows) + the INA310 converted from transparent to LATCH mode.** It is the firmware

@@ -18,6 +18,34 @@
 #include "stm32g4xx_ll_pwr.h"
 #include "stm32g4xx_hal.h"
 
+// ---------------------------------------------------------------------------
+// PD message trace (CLI 'pdtrace' → "#PD" lines on CDC).
+// Capture (ring buffer + tap points) lives in ucpd_driver.cpp — the taps sit
+// in the UCPD ISR and req_transmit/req_hr_send; cli.cpp drains + formats.
+// Default OFF; no settings persistence.
+// ---------------------------------------------------------------------------
+struct PdTraceEntry {
+    uint32_t t_ms;    // HAL_GetTick() at capture
+    uint32_t do0;     // first data object; for extended messages the low
+                      // 16 bits are the extended header. 0 if none.
+    uint16_t hdr;     // 16-bit PD message header
+    uint8_t  flags;   // PDTRACE_F_*
+    uint8_t  kind;    // PDTRACE_KIND_*
+};
+static constexpr uint8_t PDTRACE_F_TX     = 0x01;  // bit0: 0=RX, 1=TX
+static constexpr uint8_t PDTRACE_F_SOPP   = 0x02;  // bit1: SOP' (else SOP)
+static constexpr uint8_t PDTRACE_KIND_MSG = 0;     // normal message
+static constexpr uint8_t PDTRACE_KIND_HR  = 1;     // hard reset (hdr/do0 unused)
+
+extern volatile bool g_pdtrace_enabled;    // gates ALL capture; default false
+bool     pdtrace_pop(PdTraceEntry& e);     // consumer side (cli_poll)
+void     pdtrace_reset();                  // flush ring + zero all counters
+uint16_t pdtrace_take_lost();              // read-and-clear pending OVF count
+void     pdtrace_readd_lost(uint16_t n);   // put back a taken count after a
+                                           // failed OVF emit (saturates 0xFFFF)
+uint32_t pdtrace_captured();               // entries captured since enable
+uint32_t pdtrace_lost_total();             // ring overwrites since enable
+
 class UcpdDriver : public pd::IDriver {
 public:
     explicit UcpdDriver(pd::Port& port);

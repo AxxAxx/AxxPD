@@ -242,6 +242,10 @@ static bool     state_trace = false;    // :SYST:TRACE — print every PE state 
 // [TX]/[UCPD] debug prints go to the UART. Default false for clean output.
 extern volatile bool axxpd_low_trace;
 
+// PD message trace ('pdtrace'): #PD lines dropped to CDC backpressure.
+// Capture-side state (ring + captured/lost counters) lives in ucpd_driver.cpp.
+static uint32_t pdtrace_dropped = 0;
+
 // -----------------------------------------------------------------------------
 // Sequence execution state (Task S7)
 // -----------------------------------------------------------------------------
@@ -590,6 +594,7 @@ static const char* HELP_TEXT =
     "             (Not a UCPD Hard Reset - unplug the cable for a full link reset.)\r\n"
     "  trace on|off  diagnostic prints ([CC]/[RX]/[TX]/[UCPD] + PE state). Default OFF.\r\n"
     "  stream on|off [rate_hz]  CSV data streaming (default 20 Hz, e.g. 'stream on 100')\r\n"
+    "  pdtrace on|off  USB-PD message trace (#PD lines; bare 'pdtrace' = status)\r\n"
     "  seq add <V> <ms>  add voltage sequence step\r\n"
     "  seq list|clear|run|stop  manage voltage sequence\r\n"
     "\r\n"
@@ -1956,6 +1961,38 @@ static bool try_shortcut(char* line) {
         return true;
     }
 
+    // pdtrace on|off — USB-PD message trace ("#PD" lines, GoodCRC excluded)
+    //   pdtrace on|1   → flush the ring, zero counters, start capturing
+    //   pdtrace off|0  → stop capturing
+    //   pdtrace        → print status WITHOUT toggling (deliberately unlike
+    //                    'stream': an accidental toggle mid-negotiation-debug
+    //                    is worse than one extra keystroke)
+    if (match1(cmd, "PDTRACE")) {
+        if (nt >= 2) {
+            char arg[8]; strncpy(arg, tok[1], sizeof(arg)-1); arg[sizeof(arg)-1]=0; uppercase(arg);
+            if (match1(arg, "ON") || match1(arg, "1")) {
+                pdtrace_reset();        // discard stale entries + counters
+                pdtrace_dropped = 0;
+                g_pdtrace_enabled = true;
+                out("PDTRACE ON\r\n");
+            } else if (match1(arg, "OFF") || match1(arg, "0")) {
+                g_pdtrace_enabled = false;
+                out("PDTRACE OFF\r\n");
+            } else {
+                out("Usage: pdtrace [on|off]\r\n");
+            }
+        } else {
+            char b[72];
+            snprintf(b, sizeof(b), "PDTRACE %s captured=%lu lost=%lu dropped=%lu\r\n",
+                     g_pdtrace_enabled ? "ON" : "OFF",
+                     (unsigned long)pdtrace_captured(),
+                     (unsigned long)pdtrace_lost_total(),
+                     (unsigned long)pdtrace_dropped);
+            out(b);
+        }
+        return true;
+    }
+
     // rst
     if (match1(cmd, "RST")) {
         do_rst(); return true;
@@ -3081,6 +3118,155 @@ static void dispatch_one(char* line) {
 // Async event emission
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+// PD message trace drain ('pdtrace' command)
+//
+// Capture (ring buffer + tap points) lives in ucpd_driver.cpp; this side pops
+// entries and prints "#PD" lines. Line formats (the contract with the web
+// dashboard — both sides must match exactly):
+//   "#PD <t_ms> <RX|TX> <SOP|SOPP> <hdr> <NAME> <ndo>[ <do0>]"   message
+//   "#PD <t_ms> <RX|TX> HARDRESET"                                hard reset
+//   "#PD <t_ms> OVF <lost>"                                       ring overflow
+// t_ms = HAL_GetTick() at capture; hdr = %04X; do0 = %08X, present only when
+// ndo>0 or the extended bit is set (low 16 bits = extended header then).
+// -----------------------------------------------------------------------------
+
+// Message-name tables (from pdsink/src/pd/data_objects.h), indexed by the
+// 5-bit message type. nullptr / out-of-range decode as CTRL_<n> / DATA_<n> /
+// EXT_<n>. Const char* tables live in flash.
+static const char* const PD_CTRL_NAMES[] = {
+    nullptr, "GoodCRC", "GotoMin", "Accept", "Reject", "Ping", "PS_RDY",
+    "Get_Source_Cap", "Get_Sink_Cap", "DR_Swap", "PR_Swap", "VCONN_Swap",
+    "Wait", "Soft_Reset", "Data_Reset", "Data_Reset_Complete", "Not_Supported",
+    "Get_Source_Cap_Ext", "Get_Status", "FR_Swap", "Get_PPS_Status",
+    "Get_Country_Codes", "Get_Sink_Cap_Extended", "Get_Source_Info",
+    "Get_Revision",
+};
+static const char* const PD_DATA_NAMES[] = {
+    nullptr, "Source_Capabilities", "Request", "BIST", "Sink_Capabilities",
+    "Battery_Status", "Alert", "Get_Country_Info", "Enter_USB", "EPR_Request",
+    "EPR_Mode", "Source_Info", "Revision", nullptr, nullptr, "Vendor_Defined",
+};
+static const char* const PD_EXT_NAMES[] = {
+    nullptr, "Source_Capabilities_Extended", "Status", "Get_Battery_Cap",
+    "Get_Battery_Status", "Battery_Capabilities", "Get_Manufacturer_Info",
+    "Manufacturer_Info", "Security_Request", "Security_Response",
+    "Firmware_Update_Request", "Firmware_Update_Response", "PPS_Status",
+    "Country_Info", "Country_Codes", "Sink_Capabilities_Extended",
+    "Extended_Control", "EPR_Source_Capabilities", "EPR_Sink_Capabilities",
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, "Vendor_Defined_Extended",
+};
+
+// Returns the CDC result so the drain loop can stop on a wedged host.
+static uint8_t pdtrace_emit_line(const char* buf, int len) {
+    if (len <= 0) return USBD_OK;
+    // Direct CDC with a 20 ms timeout — NOT out(): a stalled host must cost
+    // at most 20 ms per line here, not out()'s 100 ms budget, and these lines
+    // are CDC-only (no UART mirror). The CDC layer fails fast with no host /
+    // DTR low, but a host that asserts DTR and stops reading the IN endpoint
+    // (suspended browser tab holding the WebSerial port) makes it spin the
+    // full timeout — so participate in the shared TX-stall watchdog: once
+    // wedged, drop to the ~2 ms probe like out(). On failure drop the line —
+    // never retry.
+    uint32_t tmo = (s_cdc_tx_stalls >= CDC_TX_STALL_LIMIT) ? CDC_TX_PROBE_MS
+                                                           : 20;
+    uint8_t res = CDC_Transmit_Blocking(reinterpret_cast<const uint8_t*>(buf),
+                                        static_cast<uint16_t>(len), tmo);
+    if (res != USBD_OK) pdtrace_dropped++;
+    if (res == USBD_BUSY) {   /* timed out — host holds DTR but isn't reading */
+        if (s_cdc_tx_stalls < CDC_TX_STALL_LIMIT) s_cdc_tx_stalls++;
+    } else {                  /* USBD_OK, or fast drop (no host / DTR low) */
+        s_cdc_tx_stalls = 0;
+    }
+    return res;
+}
+
+static void pdtrace_drain() {
+    if (!g_pdtrace_enabled) return;
+
+    // Host gone (DTR deasserted / port closed) with trace still on: without
+    // this, a later tool session (selftest, charger_test) would get #PD
+    // chatter it never asked for. Auto-disable + flush — makes the
+    // dashboard's reset-to-"Enable"-on-disconnect labeling truthful.
+    if (!CDC_HostDtr()) {
+        g_pdtrace_enabled = false;
+        pdtrace_reset();
+        return;
+    }
+
+    // Line buffer is STATIC, not stack: ST's CDC TransmitPacket references
+    // the caller buffer (no copy), so after a mid-transfer timeout the
+    // endpoint may still be reading it when this function returns — a stack
+    // buffer would dangle. cli_poll is the single consumer (reentrancy
+    // guard), and the OVF + entry lines use the buffer strictly
+    // sequentially, so one buffer is safe.
+    static char b[96];
+
+    // Overflow notice first, so the host sees the gap in sequence order.
+    uint16_t lost = pdtrace_take_lost();
+    if (lost > 0) {
+        int n = snprintf(b, sizeof(b), "#PD %lu OVF %u\r\n",
+                         (unsigned long)HAL_GetTick(), (unsigned)lost);
+        uint8_t res = pdtrace_emit_line(b, n);
+        if (res != USBD_OK) {
+            pdtrace_readd_lost(lost);  /* keep the count; the OVF report
+                survives until a pass actually transmits it */
+            if (res == USBD_BUSY) return;  /* wedged host — stop this pass;
+                entries stay in the ring / overwrite as designed */
+        }
+    }
+
+    // At most 4 entries per poll pass: bounds main-loop time (worst case
+    // 4 x 20 ms of CDC stall, still well inside PD's ~500 ms
+    // PSTransitionTimer). The ring absorbs the burst between passes. A
+    // USBD_BUSY (wedged host) ends the pass early — one timeout max per pass.
+    PdTraceEntry e{};
+    for (int i = 0; i < 4 && pdtrace_pop(e); i++) {
+        const char* dir = (e.flags & PDTRACE_F_TX) ? "TX" : "RX";
+        int n;
+        if (e.kind == PDTRACE_KIND_HR) {
+            n = snprintf(b, sizeof(b), "#PD %lu %s HARDRESET\r\n",
+                         (unsigned long)e.t_ms, dir);
+        } else {
+            unsigned type = e.hdr & 0x1F;
+            unsigned ndo  = (e.hdr >> 12) & 0x07;
+            bool ext      = (e.hdr & 0x8000) != 0;
+            const char* name = nullptr;
+            const char* prefix;
+            if (ext) {
+                prefix = "EXT";
+                if (type < sizeof(PD_EXT_NAMES) / sizeof(PD_EXT_NAMES[0]))
+                    name = PD_EXT_NAMES[type];
+            } else if (ndo > 0) {
+                prefix = "DATA";
+                if (type < sizeof(PD_DATA_NAMES) / sizeof(PD_DATA_NAMES[0]))
+                    name = PD_DATA_NAMES[type];
+            } else {
+                prefix = "CTRL";
+                if (type < sizeof(PD_CTRL_NAMES) / sizeof(PD_CTRL_NAMES[0]))
+                    name = PD_CTRL_NAMES[type];
+            }
+            char unk[16];
+            if (!name) {
+                snprintf(unk, sizeof(unk), "%s_%u", prefix, type);
+                name = unk;
+            }
+            const char* sop = (e.flags & PDTRACE_F_SOPP) ? "SOPP" : "SOP";
+            if (ndo > 0 || ext) {
+                n = snprintf(b, sizeof(b), "#PD %lu %s %s %04X %s %u %08lX\r\n",
+                             (unsigned long)e.t_ms, dir, sop, (unsigned)e.hdr,
+                             name, ndo, (unsigned long)e.do0);
+            } else {
+                n = snprintf(b, sizeof(b), "#PD %lu %s %s %04X %s %u\r\n",
+                             (unsigned long)e.t_ms, dir, sop, (unsigned)e.hdr,
+                             name, ndo);
+            }
+        }
+        if (pdtrace_emit_line(b, n) == USBD_BUSY) break;  /* wedged host */
+    }
+}
+
 static void maybe_emit_events() {
     if (!events_enabled || !s_pe || !s_port) return;
 
@@ -3364,6 +3550,7 @@ void cli_poll() {
     selftest_tick();
     seq_tick();
     maybe_emit_events();
+    pdtrace_drain();
 
     // Drain CDC RX ring buffer byte-by-byte.
     int16_t rx;

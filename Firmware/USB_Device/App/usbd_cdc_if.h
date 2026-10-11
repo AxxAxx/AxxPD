@@ -111,6 +111,7 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len);
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
 uint8_t CDC_Transmit_Blocking(const uint8_t* Buf, uint16_t Len, uint32_t timeout_ms);
 int16_t CDC_RxGetByte(void);
+uint8_t CDC_HostDtr(void);
 /* USER CODE END EXPORTED_FUNCTIONS */
 
 /**

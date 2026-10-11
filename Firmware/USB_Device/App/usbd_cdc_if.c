@@ -401,6 +401,18 @@ uint8_t CDC_Transmit_Blocking(const uint8_t* Buf, uint16_t Len, uint32_t timeout
   return USBD_OK;
 }
 
+/**
+  * @brief  Host terminal attached? (DTR asserted and device configured.)
+  *         Same condition CDC_Transmit_Blocking gates on; lets callers
+  *         (e.g. the CLI pdtrace drain) react to the host going away.
+  * @retval 1 if a host holds the port open, 0 otherwise
+  */
+uint8_t CDC_HostDtr(void)
+{
+  return (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED && s_cdc_host_dtr)
+             ? 1U : 0U;
+}
+
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
 /**

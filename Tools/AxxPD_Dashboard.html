@@ -110,6 +110,19 @@
   .fw-log{display:none;max-height:90px;overflow-y:auto;background:var(--deep);border-radius:4px;padding:6px 8px;font-size:.72rem;font-family:var(--mono);color:var(--muted);line-height:1.5}
   .fw-log .err{color:var(--red)}
 
+  /* ── PD trace panel ─────────────────────────────── */
+  .pd-panel{flex-shrink:0}
+  .pd-panel .panel-header{margin-bottom:0;cursor:pointer;user-select:none}
+  .pd-panel .panel-header:hover .panel-title{color:var(--accent)}
+  .pd-count{font-size:.75rem;color:var(--muted);font-family:var(--mono);text-transform:none;letter-spacing:0;margin-left:8px}
+  .pd-head-btns{display:flex;gap:6px;align-items:center}
+  .pd-log{max-height:220px;overflow-y:auto;overflow-x:auto;background:var(--deep);border-radius:4px;padding:8px 10px;font-size:.78rem;font-family:var(--mono);line-height:1.6;white-space:pre;margin-top:12px}
+  .pd-log .dir-rx{color:var(--txt)}
+  .pd-log .dir-tx{color:var(--accent)}
+  .pd-log .hard{color:var(--red);font-weight:700}
+  .pd-log .meta{color:var(--muted)}
+  .pd-log .ovf{color:var(--muted);font-style:italic}
+
   /* ── No serial overlay ──────────────────────────── */
   .no-serial{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;z-index:999}
   .no-serial h2{color:var(--accent);font-family:var(--sans)}
@@ -133,7 +146,7 @@
 <div class="header">
   <div class="brand">
     <img src="../Documentation/logo.png" alt="AxxPD">
-    <span class="version">v1.0</span>
+    <span class="version">v1.1</span>
   </div>
   <div class="conn-bar">
     <div class="status-dot" id="statusDot"></div>
@@ -197,6 +210,18 @@
     <div class="chart-tooltip" id="chartTooltip"></div>
   </div>
 
+  <!-- PD trace -->
+  <div class="panel pd-panel">
+    <div class="panel-header" onclick="pdToggle()">
+      <span class="panel-title">PD Trace <span class="fw-chevron" id="pdChevron">&#9656;</span><span class="pd-count" id="pdCount"></span></span>
+      <span class="pd-head-btns">
+        <button id="pdEnBtn" onclick="event.stopPropagation();pdTraceToggle()" style="padding:3px 10px;font-size:.75rem">Enable</button>
+        <button onclick="event.stopPropagation();pdClear()" style="padding:3px 10px;font-size:.75rem">Clear</button>
+      </span>
+    </div>
+    <div class="pd-log" id="pdLog" style="display:none"></div>
+  </div>
+
   <!-- Terminal -->
   <div class="panel terminal-panel">
     <div class="panel-header">
@@ -253,6 +278,9 @@ let cmdHistIdx = -1;
 const HISTORY_LEN = 120;
 const voltHist = [], currHist = [], timeHist = [];
 let chartDirty = false;
+const chartMarkers = [];      // {t: host ms, label, color} — PD/contract events
+const MARKER_CAP = 60;
+let pdCount = 0, pdTraceOn = false, pdAutoScroll = true;
 let pendingCt = false, pendingList = false;
 let pipePromise = null;
 
@@ -307,6 +335,7 @@ function setConnected(v) {
   $dot.classList.toggle('on', v);
   $stxt.textContent = v ? 'Connected' : 'Disconnected';
   $btn.textContent = v ? 'Disconnect' : 'Connect';
+  if (!v && pdTraceOn) { pdTraceOn = false; pdUpdateBtn(); } // firmware default is off after reset
   fwUpdateButtons(); // Flash button depends on `connected`
 }
 
@@ -373,6 +402,11 @@ function processIncoming(chunk) {
       parseStream(line);
       continue;
     }
+    if (line.startsWith('#PD ')) {
+      parsePdTrace(line); // never logged to the terminal — would flood it
+      continue;
+    }
+    if (line.startsWith('#EVT ')) evtMarker(line); // marker only; still logged below
     logRx(line);
     parseLine(line);
   }
@@ -470,6 +504,7 @@ function pushData(v, i) {
   const now = Date.now();
   voltHist.push(v); currHist.push(i); timeHist.push(now);
   while (voltHist.length > HISTORY_LEN) { voltHist.shift(); currHist.shift(); timeHist.shift(); }
+  while (chartMarkers.length && chartMarkers[0].t < timeHist[0]) chartMarkers.shift();
   chartDirty = true;
 }
 
@@ -591,6 +626,30 @@ function drawChart() {
   drawFill(currHist, iMin, iMax, '#e07b39');
   drawLine(voltHist, vMin, vMax, '#f5c542');
   drawLine(currHist, iMin, iMax, '#e07b39');
+
+  // Event markers (PD trace / contract events), host-time mapped onto timeHist
+  if (chartMarkers.length && n >= 2) {
+    ctx.font = '9px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+    ctx.textAlign = 'center';
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1;
+    const t0 = timeHist[0], tN = timeHist[n - 1];
+    let row = 0;
+    for (const mk of chartMarkers) {
+      if (mk.t < t0 || mk.t > tN) continue; // outside the visible window
+      let j = 0;
+      while (j < n - 2 && timeHist[j + 1] < mk.t) j++;
+      const span = timeHist[j + 1] - timeHist[j];
+      const k = j + (span > 0 ? (mk.t - timeHist[j]) / span : 0);
+      const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+      ctx.strokeStyle = mk.color + '59'; // ~35% alpha
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
+      ctx.fillStyle = mk.color;
+      ctx.fillText(mk.label, x, pad.t + 9 + (row % 2) * 10); // alternate 2 label rows
+      row++;
+    }
+    ctx.setLineDash([]);
+  }
 }
 
 /* ── Chart hover tooltip ──────────────────────────────────── */
@@ -786,6 +845,119 @@ function appendLog(cls, msg) {
 }
 function clearTerminal() { $log.innerHTML = ''; }
 
+/* ── PD trace ──────────────────────────────────────────────── */
+// '#PD <t_ms> <RX|TX> <SOP|SOPP> <hdr> <NAME> <ndo>[ <do0>]' from the firmware
+// trace ring. GoodCRC is never traced. Also: '#PD <t> <RX|TX> HARDRESET' and
+// '#PD <t> OVF <lost>'. These lines bypass the terminal (10-30 per negotiation).
+const $pdLog = document.getElementById('pdLog');
+const $pdChevron = document.getElementById('pdChevron');
+const $pdCount = document.getElementById('pdCount');
+const $pdEnBtn = document.getElementById('pdEnBtn');
+
+$pdLog.addEventListener('scroll', () => {
+  pdAutoScroll = $pdLog.scrollHeight - $pdLog.scrollTop - $pdLog.clientHeight < 30;
+});
+
+// Chart marker events: NAME -> short label (red for the two failure-ish ones)
+const PD_MARKER_LABELS = {
+  Request: 'REQ', Accept: 'ACC', Reject: 'REJ', PS_RDY: 'RDY',
+  EPR_Mode: 'EPR', EPR_Request: 'EREQ', Soft_Reset: 'SRST', HARDRESET: 'HRST', Alert: 'ALRT'
+};
+const PD_MARKER_RED = { HARDRESET: true, Reject: true };
+
+function pushMarker(label, color) {
+  chartMarkers.push({ t: Date.now(), label, color });
+  while (chartMarkers.length > MARKER_CAP) chartMarkers.shift();
+  if (timeHist.length) {
+    while (chartMarkers.length && chartMarkers[0].t < timeHist[0]) chartMarkers.shift();
+  }
+  chartDirty = true;
+}
+
+function pdNameMarker(name) {
+  const label = PD_MARKER_LABELS[name];
+  if (!label) return;
+  pushMarker(label, PD_MARKER_RED[name] ? '#d94f4f' : '#4a9eff'); // --red / --accent
+}
+
+// '#EVT CONTRACT <desc>' -> contract marker; first voltage-looking token as label
+function evtMarker(line) {
+  if (!line.startsWith('#EVT CONTRACT')) return;
+  if (line.slice(13).trim() === 'NONE') { pushMarker('LOST', '#d94f4f'); return; } // --red: contract lost
+  const m = line.slice(13).match(/(\d+(?:\.\d+)?)\s*V\b/i);
+  pushMarker(m ? m[1] + 'V' : 'CT', '#f5c542'); // --volt
+}
+
+function parsePdTrace(line) {
+  const tok = line.split(/\s+/); // tok[0] === '#PD'
+  if (tok.length < 3) return;
+  const t = tok[1];
+  if (tok[2] === 'OVF') {
+    pdAppendRow(mkSpan('ovf', '— ring overflow, ' + (tok[3] || '?') + ' messages lost —'));
+    return;
+  }
+  const dir = tok[2]; // RX | TX
+  if (tok[3] === 'HARDRESET') {
+    pdCount++;
+    pdAppendRow(mkSpan('meta', String(t).padStart(8) + '  '), mkSpan('hard', dir + '  HARDRESET'));
+    pdNameMarker('HARDRESET');
+    return;
+  }
+  if (tok.length < 7) return;
+  const sop = tok[3], hdr = tok[4], name = tok[5], ndo = tok[6], do0 = tok[7];
+  pdCount++;
+  let meta = 'hdr=' + hdr + ' ndo=' + ndo;
+  if (do0 !== undefined) meta += ' do0=' + do0;
+  if (sop === 'SOPP') meta += " SOP'";
+  pdAppendRow(
+    mkSpan('meta', String(t).padStart(8) + '  '),
+    mkSpan(dir === 'TX' ? 'dir-tx' : 'dir-rx', dir + '  ' + name + '  '),
+    mkSpan('meta', meta)
+  );
+  pdNameMarker(name);
+}
+
+function mkSpan(cls, text) {
+  const s = document.createElement('span');
+  s.className = cls;
+  s.textContent = text;
+  return s;
+}
+
+function pdAppendRow(...spans) {
+  const div = document.createElement('div');
+  for (const s of spans) div.appendChild(s);
+  $pdLog.appendChild(div);
+  while ($pdLog.childElementCount > 400) $pdLog.removeChild($pdLog.firstChild);
+  if (pdAutoScroll) $pdLog.scrollTop = $pdLog.scrollHeight;
+  $pdCount.textContent = pdCount > 0 ? pdCount + ' msgs' : '';
+}
+
+function pdToggle() {
+  const open = $pdLog.style.display === 'none';
+  $pdLog.style.display = open ? '' : 'none';
+  $pdChevron.classList.toggle('open', open);
+  if (open) $pdLog.scrollTop = $pdLog.scrollHeight; // rows appended while collapsed couldn't scroll
+}
+
+function pdUpdateBtn() { $pdEnBtn.textContent = pdTraceOn ? 'Disable' : 'Enable'; }
+
+function pdTraceToggle() {
+  if (updaterActive) return; // the firmware updater owns the port
+  if (!port || !connected) return; // sendLine would silently no-op
+  pdTraceOn = !pdTraceOn;
+  sendLine(pdTraceOn ? 'pdtrace on' : 'pdtrace off');
+  pdUpdateBtn();
+}
+
+function pdClear() {
+  $pdLog.innerHTML = '';
+  pdCount = 0;
+  $pdCount.textContent = '';
+  chartMarkers.length = 0;
+  chartDirty = true;
+}
+
 /* ── Firmware update ───────────────────────────────────────── */
 // Talks the bootloader's line-based upload protocol over the same CDC port.
 // While updaterActive is set, the normal dashboard I/O (read loop restart,
@@ -865,6 +1037,7 @@ function fwUpdateButtons() {
   $fwFlashBtn.disabled = !(connected && fwFileInfo && !fwUpdating && !updaterActive);
   $btn.disabled = fwUpdating || updaterActive;
   $cmd.disabled = updaterActive;
+  $pdEnBtn.disabled = updaterActive; // no pdtrace traffic during a firmware update
 }
 
 function fwUiBusy(busy) {
