@@ -6,7 +6,7 @@
 <title>AxxPD Dashboard</title>
 <script data-boot>/* Apply the stored theme BEFORE first paint (no flash-of-wrong-theme). */
 (function(){var t=null;try{t=localStorage.getItem('axxpd.theme')}catch(e){}
-if(t!=='dark'&&t!=='light'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark'}
+if(t!=='dark'&&t!=='light'){t='dark'} /* always start dark unless the user chose light */
 document.documentElement.setAttribute('data-theme',t)})();
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -242,7 +242,7 @@ document.documentElement.setAttribute('data-theme',t)})();
   .pwr-btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 
   /* Main grid + panels (matte machined modules: hairline edge, faint material finish) */
-  .main{display:flex;flex-direction:column;gap:10px;padding:12px;flex:1;min-height:0;width:100%;max-width:1680px;margin:0 auto}
+  .main{display:flex;flex-direction:column;gap:10px;padding:12px;flex:1;min-height:0;width:100%}
   .panel{background:var(--panel-grad);border-radius:3px;padding:14px 16px;border:1px solid var(--hairline)}
   .panel-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;padding-bottom:9px;border-bottom:1px solid var(--hairline2)}
   .panel-title{font-family:var(--disp);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.18em;font-weight:600;display:flex;align-items:center}
@@ -256,10 +256,12 @@ document.documentElement.setAttribute('data-theme',t)})();
   .panel.collapsed{height:auto!important;min-height:0;resize:none}
 
   /* Resizable areas: make Chrome's corner grip visible in both themes */
-  .term-log::-webkit-resizer,.pd-log::-webkit-resizer,.chart-panel::-webkit-resizer{
-    background:linear-gradient(135deg,transparent 0 55%,var(--resizer) 55% 65%,transparent 65% 75%,var(--resizer) 75% 85%,transparent 85%);
-  }
-
+  /* Full-width drag bars replace the native corner grip (undiscoverable under a scrollbar) */
+  .rs-handle{height:11px;margin-top:5px;flex-shrink:0;cursor:ns-resize;touch-action:none;user-select:none;border-radius:2px;
+    background:linear-gradient(var(--resizer) 1px,transparent 1px,transparent 4px,var(--resizer) 4px,var(--resizer) 5px,transparent 5px) center/44px 6px no-repeat;
+    transition:background-color .15s ease-out;
+    border:1px solid transparent}
+  .rs-handle:hover,.rs-handle.dragging{background-color:var(--chip-bg);border-color:var(--hairline)}
   /* Readings panel — voltage is the hero */
   .readings-panel{padding:18px 22px 14px}
   /* Subgrid keeps label / value / SET rows of all three readouts on shared lines at any
@@ -292,7 +294,7 @@ document.documentElement.setAttribute('data-theme',t)})();
   .volt-input{width:92px;text-align:right}
 
   /* Chart panel */
-  .chart-panel{display:flex;flex-direction:column;height:clamp(240px,32vh,430px);min-height:200px;resize:vertical;overflow:hidden;flex-shrink:0}
+  .chart-panel{display:flex;flex-direction:column;height:clamp(240px,32vh,430px);min-height:200px;overflow:hidden;flex-shrink:0}
   .chart-panel .panel-header{margin-bottom:8px}
   .chart-head-btns{display:flex;align-items:center}
   #btnCsv{margin-right:18px}
@@ -302,7 +304,7 @@ document.documentElement.setAttribute('data-theme',t)})();
 
   /* Terminal panel */
   .terminal-panel{flex-shrink:0}
-  .term-log{height:300px;min-height:120px;max-height:80vh;resize:vertical;overflow-y:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all}
+  .term-log{height:300px;min-height:120px;max-height:80vh;overflow-y:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all}
   .term-log .tx{color:var(--log-tx)}
   .term-log .rx{color:var(--log-rx)}
   .term-log .err{color:var(--log-err)}
@@ -334,7 +336,7 @@ document.documentElement.setAttribute('data-theme',t)})();
   .pd-panel .panel-header:hover .panel-title{color:var(--txt)}
   .pd-count{font-size:.78rem;color:var(--faint);font-family:var(--mono);text-transform:none;letter-spacing:0;margin-left:10px;font-weight:400}
   .pd-head-btns{display:flex;gap:8px;align-items:center}
-  .pd-log{height:230px;min-height:80px;max-height:75vh;resize:vertical;overflow-y:auto;overflow-x:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.65;white-space:pre;margin-top:14px}
+  .pd-log{height:230px;min-height:80px;max-height:75vh;overflow-y:auto;overflow-x:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.65;white-space:pre;margin-top:14px}
   .pd-log .dir-rx{color:var(--log-rx)}
   .pd-log .dir-tx{color:var(--log-tx)}
   .pd-log .hard{color:var(--log-err);font-weight:700}
@@ -466,6 +468,7 @@ document.documentElement.setAttribute('data-theme',t)})();
       <canvas id="chart"></canvas>
       <div class="chart-tooltip" id="chartTooltip"></div>
     </div>
+    <div class="rs-handle" data-rs="chartPanel" title="Drag to resize"></div>
   </div>
 
   <!-- PD trace -->
@@ -478,6 +481,7 @@ document.documentElement.setAttribute('data-theme',t)})();
       </span>
     </div>
     <div class="pd-log" id="pdLog" style="display:none"></div>
+    <div class="rs-handle" data-rs="pdLog" title="Drag to resize" style="display:none"></div>
   </div>
 
   <!-- Terminal -->
@@ -488,6 +492,7 @@ document.documentElement.setAttribute('data-theme',t)})();
     </div>
     <div id="termBody">
       <div class="term-log" id="termLog"></div>
+      <div class="rs-handle" data-rs="termLog" title="Drag to resize"></div>
       <div class="term-input">
         <span class="term-prompt">&gt;</span>
         <input type="text" id="cmdInput" placeholder="Type command... (Enter to send)" onkeydown="handleCmdKey(event)">
@@ -615,7 +620,7 @@ function themeInit() {
   if (t !== 'dark' && t !== 'light') {
     try { t = localStorage.getItem('axxpd.theme'); } catch {}
     if (t !== 'dark' && t !== 'light')
-      t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+      t = 'dark'; // always start dark unless the user explicitly chose light
     document.documentElement.setAttribute('data-theme', t);
   }
   refreshPalette();
@@ -1896,6 +1901,10 @@ function collapseSet(key, collapsed, persist) {
   const c = COLLAPSE[key];
   c.$panel.classList.toggle('collapsed', collapsed);
   c.$body.style.display = collapsed ? 'none' : '';
+  // A resize handle that sits as the body's next sibling (pd log, chart area)
+  // must hide/show with it; handles INSIDE a body (terminal) follow automatically.
+  const sib = c.$body.nextElementSibling;
+  if (sib && sib.classList.contains('rs-handle')) sib.style.display = collapsed ? 'none' : '';
   c.$chev.classList.toggle('open', !collapsed);
   c.$head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   if (persist) { try { localStorage.setItem('axxpd.col.' + key, collapsed ? '1' : '0'); } catch {} }
@@ -1966,6 +1975,36 @@ if (typeof ResizeObserver === 'function') {
     resizeSaveTimer = setTimeout(resizeSaveFlush, 400); // debounce the localStorage writes
   });
   for (const r of RESIZE_SAVE) ro.observe(r.el);
+}
+
+/* Drag-to-resize via the full-width .rs-handle bars (the native corner grip was
+   hidden under the scrollbars and effectively undiscoverable). */
+const RS_BY_KEY = {}; for (const r of RESIZE_SAVE) RS_BY_KEY[r.key] = r;
+for (const h of document.querySelectorAll('.rs-handle')) {
+  const r = RS_BY_KEY[h.dataset.rs];
+  if (!r) continue;
+  h.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    h.setPointerCapture(e.pointerId);
+    h.classList.add('dragging');
+    const startY = e.clientY, startH = r.el.offsetHeight;
+    const vh = window.innerHeight || 800;
+    const move = (ev) => {
+      const nh = Math.round(Math.min(Math.max(startH + (ev.clientY - startY), r.min), vh * r.maxFrac));
+      r.el.style.height = nh + 'px';
+      if (r.el === COLLAPSE.chart.$panel) chartDirty = true;
+    };
+    const up = () => {
+      h.classList.remove('dragging');
+      h.removeEventListener('pointermove', move);
+      h.removeEventListener('pointerup', up);
+      h.removeEventListener('pointercancel', up);
+      resizeSaveFlush();
+    };
+    h.addEventListener('pointermove', move);
+    h.addEventListener('pointerup', up);
+    h.addEventListener('pointercancel', up);
+  });
 }
 </script>
 </body>
