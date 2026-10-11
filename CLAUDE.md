@@ -51,9 +51,13 @@ breaker 7.35 → **14.7 A** (EX-6007PoE start surge >7.35 A even at full 20 V �
 held, fault said OCP (LTC4368)). Matching INA228 cal (0.0034f, Imax 10 A) is on branch
 **`shunt-3m4`** (`1aaf498`) — **until that is flashed, the device reads current 2× high.**
 Result: EX-6007PoE (previously impossible) now starts at 20 V; surge ~6 A rides through.
-**Rev-1.4 PCB pre-test ECO (decided 2026-10-10):** C11 → 1 nF 100 V C0G (GRM1555C2A102JA01);
-R5 → 3.4 mΩ (2nd 6.8 mΩ WSL25126L800FEA18 in parallel, symmetric Kelvin); **swap R36 ↔ R37**
-(→ 10.2 k top / 20.5 k bottom = INA310 trip 13.2 A on 3.4 mΩ); firmware = this branch.
+**Rev-1.4 PCB pre-test ECO (FINAL 2026-10-11, parts ordered — supersedes the 2026-10-10
+parallel-shunt version):** R5 → **3.5 mΩ single shunt** (2512 metal-strip ≥2 W, e.g.
+ERJ-M1WSF3M5U; LTC4368 breaker 14.29 A); **R36 → 5.62 k** (R37 stays 10.2 k; INA310 trip
+13.29 A); C11 → 1 nF 100 V C0G (GRM1555C2A102JA01); firmware = this branch **after**
+`AXXPD_SHUNT_OHMS` 0.0034f → **0.0035f** + rebuild (staged `Firmware/release/` binaries are
+stale for rev 1.4; the bench unit stays 3.4 mΩ/0.0034f). Full rework + test sequence:
+`AxxPD_dev/Documentation/REV1_4_BRINGUP.md`.
 
 ## STATUS 2026-10-09
 
