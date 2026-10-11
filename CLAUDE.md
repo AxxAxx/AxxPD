@@ -33,9 +33,15 @@ machined surfaces (no glows, border-OR-shadow depth grammar, 2-3px radii), raise
 (disabled when disconnected — also fixes an old label-desync), **graph PAUSE** (frozen window,
 live buffers keep filling, tooltip inspects frozen data) and **CSV session export**
 (40k-sample log, header row). Design pass guided by the frontend-design skill + the
-Impeccable rule set (repo cloned read-only; full plugin not installed). All element
-IDs/function names preserved; headless regression harness 26/26 incl. pause/CSV/output-button
-paths. Still pending: eyes-on browser check; collapsible panel headers are mouse-only. Files:
+Impeccable rule set (repo cloned read-only; full plugin not installed). **v1.3 (same day):**
+dark/LIGHT THEME (all colors as CSS tokens on :root[data-theme], canvas palette re-read via
+refreshPalette(), chart markers store semantic keys not colors, sun/moon header toggle,
+localStorage + prefers-color-scheme, pre-paint boot script); ALL panels collapsible
+(keyboard-accessible, persisted) + term/pd logs and chart panel drag-RESIZABLE (persisted);
+readouts aligned via subgrid; responsive breakpoints 560/640/700/900/1680px; header slimmed;
+"GUI v1.3" version chip (decoupled from fw version). Harness grew to 35/35; WCAG contrast
+computed for both themes (light hero V = #8f6d00 to clear 4.5:1). Still pending: eyes-on
+browser check in both themes at several widths. Files:
 `ucpd_driver.h/.cpp`, `cli.cpp`, `usbd_cdc_if.c/h`, `Tools/AxxPD_Dashboard.html`. Both make
 configs build clean (app 207080 B ≈ 88 % of 230 KB). Self-test after flash: 50/53 — the 3
 fails are all "28 V measures 23.09 V" and reproduce IDENTICALLY on the pre-feature binary
