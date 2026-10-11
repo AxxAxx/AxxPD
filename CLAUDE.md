@@ -25,7 +25,17 @@ Default OFF, not persisted, **auto-disables on DTR drop** (`CDC_HostDtr()` acces
 usbd_cdc_if.c USER CODE block) so Python tools never see `#PD` chatter. Dashboard v1.1:
 PD Trace collapsible panel (enable toggle + clear, 400-row cap, textContent-only) and chart
 markers (REQ/ACC/REJ/RDY/EPR/EREQ/SRST/HRST/ALRT + contract `#EVT` markers incl. red LOST on
-CONTRACT NONE) interpolated onto the time axis by host arrival time. Files:
+CONTRACT NONE) interpolated onto the time axis by host arrival time. **Dashboard v1.2
+(2026-10-11, same day): full industrial-modern redesign** — IBM Plex Sans chrome + JetBrains
+Mono data + Chakra Petch silkscreen headers (Google Fonts, offline-degradable), matte
+machined surfaces (no glows, border-OR-shadow depth grammar, 2-3px radii), raised type scale
+(hero 4.5rem voltage, 13px+ axis ticks, muted text ≥4.5:1), instrument-style OUTPUT pill
+(disabled when disconnected — also fixes an old label-desync), **graph PAUSE** (frozen window,
+live buffers keep filling, tooltip inspects frozen data) and **CSV session export**
+(40k-sample log, header row). Design pass guided by the frontend-design skill + the
+Impeccable rule set (repo cloned read-only; full plugin not installed). All element
+IDs/function names preserved; headless regression harness 26/26 incl. pause/CSV/output-button
+paths. Still pending: eyes-on browser check; collapsible panel headers are mouse-only. Files:
 `ucpd_driver.h/.cpp`, `cli.cpp`, `usbd_cdc_if.c/h`, `Tools/AxxPD_Dashboard.html`. Both make
 configs build clean (app 207080 B ≈ 88 % of 230 KB). Self-test after flash: 50/53 — the 3
 fails are all "28 V measures 23.09 V" and reproduce IDENTICALLY on the pre-feature binary

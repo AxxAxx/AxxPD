@@ -4,140 +4,190 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AxxPD Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   *{margin:0;padding:0;box-sizing:border-box}
   :root{
-    --bg:#111214;
-    --panel:#1c1e22;
-    --panel-border:#2a2d33;
-    --accent:#4a9eff;
-    --volt:#f5c542;
-    --curr:#e07b39;
-    --pwr:#5dbf8a;
-    --red:#d94f4f;
-    --grn:#5dbf8a;
-    --txt:#d6d6d6;
-    --muted:#6a6a80;
-    --deep:#0d0e10;
-    --sans:system-ui,-apple-system,'Segoe UI',sans-serif;
-    --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Consolas,monospace;
+    --bg:#0b0d10;
+    --panel-hi:#181b20;
+    --panel-lo:#14171c;
+    --hairline:rgba(255,255,255,.07);
+    --deep:#0a0c0f;
+    --accent:#58a6ff;
+    --volt:#f8c842;
+    --curr:#f28a3d;
+    --pwr:#3fcf8e;
+    --red:#e25555;
+    --grn:#3fcf8e;
+    --txt:#e8eaed;
+    --muted:#98a2b3;
+    --faint:#707b89;
+    --disp:'Chakra Petch','Segoe UI',system-ui,-apple-system,sans-serif;
+    --sans:'IBM Plex Sans','Segoe UI',system-ui,-apple-system,sans-serif;
+    --mono:'JetBrains Mono',ui-monospace,'Cascadia Mono',Consolas,monospace;
   }
-  body{background:var(--bg);color:var(--txt);font-family:var(--sans);height:100vh;display:flex;flex-direction:column;overflow:auto}
+  html{font-size:16px}
+  body{
+    background:
+      linear-gradient(rgba(255,255,255,.013) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(255,255,255,.013) 1px,transparent 1px),
+      var(--bg);
+    background-size:44px 44px,44px 44px,auto;
+    color:var(--txt);font-family:var(--sans);font-size:15px;
+    height:100vh;display:flex;flex-direction:column;overflow:auto;
+  }
 
-  /* ── Header ─────────────────────────────────────── */
-  .header{display:flex;align-items:center;justify-content:space-between;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--panel-border);flex-shrink:0}
-  .brand{display:flex;align-items:center;gap:10px}
-  .brand img{height:48px;filter:invert(1) brightness(.9)}
-  .brand .version{font-size:.75rem;color:var(--muted);font-family:var(--mono)}
-  .conn-bar{display:flex;align-items:center;gap:10px}
-  .status-dot{width:13px;height:13px;border-radius:50%;background:var(--red);transition:all .3s}
-  .status-dot.on{background:var(--grn);box-shadow:0 0 8px var(--grn)}
-  .conn-bar span{font-size:.8rem;color:var(--muted);font-family:var(--sans)}
+  /* Load-in reveal (one short orchestrated moment; static afterwards) */
+  @keyframes panelIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .header{animation:panelIn .2s ease-out both}
+  .main>.panel{animation:panelIn .22s ease-out both}
+  .main>.panel:nth-child(1){animation-delay:.03s}
+  .main>.panel:nth-child(2){animation-delay:.06s}
+  .main>.panel:nth-child(3){animation-delay:.09s}
+  .main>.panel:nth-child(4){animation-delay:.12s}
+  .main>.panel:nth-child(5){animation-delay:.15s}
+  .main>.panel:nth-child(6){animation-delay:.18s}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 
-  /* ── Buttons ────────────────────────────────────── */
-  button{background:var(--panel);color:var(--txt);border:1px solid var(--panel-border);padding:6px 14px;border-radius:4px;cursor:pointer;font-family:var(--sans);font-size:.85rem;transition:border-color .15s,background .15s,transform .05s}
-  button:hover{border-color:var(--accent)}
+  /* Header */
+  .header{display:flex;align-items:center;justify-content:space-between;padding:11px 20px;background:linear-gradient(180deg,#15181d,#111419);border-bottom:1px solid var(--hairline);flex-shrink:0}
+  .brand{display:flex;align-items:center;gap:12px}
+  .brand img{height:44px;filter:invert(1) brightness(.92)}
+  .brand .version{font-size:.78rem;color:var(--muted);font-family:var(--mono);letter-spacing:.06em;border:1px solid var(--hairline);background:rgba(255,255,255,.03);padding:2px 8px;border-radius:2px}
+  .conn-bar{display:flex;align-items:center;gap:12px}
+  .conn-chip{display:flex;align-items:center;gap:9px;padding:7px 14px;border-radius:3px;border:1px solid var(--hairline);background:rgba(255,255,255,.03)}
+  .status-dot{width:10px;height:10px;border-radius:50%;background:var(--red);flex-shrink:0}
+  .status-dot.on{background:var(--grn)}
+  #statusText{font-family:var(--sans);font-size:.82rem;font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
+  .status-dot.on~#statusText{color:var(--grn)}
+
+  /* Buttons & inputs */
+  button{font-family:var(--sans);font-size:.8rem;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--txt);background:linear-gradient(180deg,#1c2026,#171a20);border:1px solid rgba(255,255,255,.12);padding:8px 16px;border-radius:3px;cursor:pointer;transition:border-color .15s ease-out,background .15s ease-out,color .15s ease-out,transform .05s ease-out}
+  button:hover:not(:disabled){border-color:var(--accent);background:linear-gradient(180deg,#20252d,#1a1e25)}
   button:active:not(:disabled){transform:translateY(1px)}
-  button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-  button:disabled{opacity:.38;cursor:not-allowed}
-  button.primary{padding:8px 22px;font-weight:600;letter-spacing:.03em;border-color:var(--accent);border-width:2px}
-  button.primary.on{background:var(--grn);color:#111;border-color:var(--grn);box-shadow:0 0 10px #5dbf8a40}
-  button.primary.off{background:var(--red);color:#fff;border-color:var(--red)}
-  button.danger{border-color:var(--red)}
-  button.danger.active{background:var(--red);color:#fff;border-color:var(--red)}
-  select,input[type=text]{background:var(--deep);color:var(--txt);border:1px solid var(--panel-border);padding:6px 10px;border-radius:4px;font-family:var(--mono);font-size:.85rem}
-  select:focus,input[type=text]:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px #4a9eff22}
+  button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  button:disabled{opacity:.5;color:var(--faint);font-weight:500;background:#15181d;border-color:rgba(255,255,255,.06);cursor:not-allowed}
+  button.primary{border-color:rgba(88,166,255,.6);background:linear-gradient(180deg,#2b61ac,#234f8e);color:#eaf2ff;padding:9px 22px}
+  button.primary:hover:not(:disabled){border-color:#79b4f7;background:linear-gradient(180deg,#3069ba,#265699)}
+  button.danger{border-color:rgba(226,85,85,.55)}
+  button.danger.active{background:linear-gradient(180deg,#a93c3c,#8a3030);border-color:var(--red);color:#fff}
+  button.chip-btn{padding:5px 13px;font-size:.75rem;letter-spacing:.08em}
+  button.chip-btn.active{background:linear-gradient(180deg,#eec04a,#d6a532);border-color:#f3c64d;color:#201803}
+  button.chip-btn.active:hover:not(:disabled){border-color:#f8d87a;background:linear-gradient(180deg,#f2c651,#dcab38)}
+  select,input[type=text]{background:var(--deep);color:var(--txt);border:1px solid rgba(255,255,255,.12);padding:8px 12px;border-radius:3px;font-family:var(--mono);font-size:.9rem}
+  select:focus,input[type=text]:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
 
-  /* ── Main grid ──────────────────────────────────── */
-  .main{display:flex;flex-direction:column;gap:12px;padding:12px;flex:1;min-height:0}
-  .panel{background:var(--panel);border-radius:6px;padding:16px;border:1px solid var(--panel-border)}
-  .panel-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-  .panel-title{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;font-weight:600}
+  /* Output power control */
+  .pwr-btn{display:inline-flex;align-items:center;gap:12px;height:48px;padding:0 24px;border-radius:3px;font-size:.95rem;font-weight:700;letter-spacing:.14em;border:1px solid rgba(255,255,255,.16);background:linear-gradient(180deg,#1c2026,#15181d)}
+  .pwr-ind{width:11px;height:11px;border-radius:50%;flex-shrink:0;background:#3c434d}
+  .pwr-btn.off .pwr-ind{background:#7a2a2a}
+  .pwr-btn.off:hover:not(:disabled){border-color:rgba(255,255,255,.34);background:linear-gradient(180deg,#20252d,#181b21)}
+  .pwr-btn.on{background:linear-gradient(180deg,#31b87c,#249c66);border-color:#5fdfa4;color:#04291a}
+  .pwr-btn.on .pwr-ind{background:#eafff4}
+  .pwr-btn.on:hover:not(:disabled){border-color:#8aefc0;background:linear-gradient(180deg,#36c285,#28a66d)}
+  .pwr-btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 
-  /* ── Readings panel ─────────────────────────────── */
-  .readings-panel{padding:20px 24px 16px}
-  .readings{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}
-  .reading{text-align:center}
-  .reading .label{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;font-family:var(--sans)}
-  .reading .value{font-size:2.8rem;font-weight:700;line-height:1.1;font-family:var(--mono)}
-  .reading .unit{font-size:1.3rem;color:var(--muted);margin-left:2px;vertical-align:.15em}
-  .reading.volt .value{color:var(--volt)}
-  .reading.curr .value{color:var(--curr)}
-  .reading.pwr .value{color:var(--pwr)}
-  .set-val{font-size:1.1rem;color:var(--muted);margin-top:6px;font-weight:500;font-family:var(--mono)}
-  .info-row{display:flex;gap:16px;margin-top:14px;align-items:center;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--panel-border)}
-  .info-row .temp{font-size:.85rem;color:var(--txt);font-family:var(--mono)}
-  .info-row .pdo-info{font-size:.82rem;color:var(--accent);background:var(--deep);padding:4px 10px;border-radius:4px;font-family:var(--mono)}
+  /* Main grid + panels (matte machined modules: hairline edge, faint material finish) */
+  .main{display:flex;flex-direction:column;gap:10px;padding:12px;flex:1;min-height:0}
+  .panel{background:linear-gradient(180deg,var(--panel-hi),var(--panel-lo));border-radius:3px;padding:14px 16px;border:1px solid var(--hairline)}
+  .panel-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;padding-bottom:9px;border-bottom:1px solid rgba(255,255,255,.06)}
+  .panel-title{font-family:var(--disp);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.18em;font-weight:600;display:flex;align-items:center}
+  .panel-title::before{content:'';display:inline-block;width:4px;height:13px;background:var(--accent);margin-right:10px}
 
-  /* ── Controls panel ─────────────────────────────── */
-  .controls-panel{padding:12px 16px}
-  .controls{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-  .ctrl-group{display:flex;align-items:center;gap:6px}
-  .ctrl-sep{width:1px;height:24px;background:var(--panel-border);margin:0 8px}
-  .ctrl-label{font-size:.75rem;color:var(--muted);font-family:var(--sans)}
-  .volt-input{width:80px;text-align:right;font-family:var(--mono)}
+  /* Readings panel — voltage is the hero */
+  .readings-panel{padding:18px 22px 14px}
+  .readings{display:grid;grid-template-columns:1.6fr 1fr 1fr;gap:24px;align-items:end}
+  .reading .label{font-family:var(--sans);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.22em;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:9px}
+  .reading .label::before{content:'';width:18px;height:3px;background:var(--faint);flex-shrink:0}
+  .reading.volt .label::before{background:var(--volt)}
+  .reading.curr .label::before{background:var(--curr)}
+  .reading.pwr .label::before{background:var(--pwr)}
+  .reading .label::after{content:'';flex:1;height:1px;background:rgba(255,255,255,.07)}
+  .reading .value{font-weight:600;line-height:1.05;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .reading.volt .value{font-size:4.5rem;color:var(--volt)}
+  .reading.curr .value{font-size:2.6rem;color:var(--curr)}
+  .reading.pwr .value{font-size:2.6rem;color:var(--pwr)}
+  .reading .unit{font-size:.38em;color:var(--muted);margin-left:.18em;font-weight:500}
+  .set-val{font-size:.95rem;color:var(--muted);margin-top:8px;font-weight:500;font-family:var(--mono);letter-spacing:.04em}
+  .info-row{display:flex;gap:18px;margin-top:16px;align-items:center;flex-wrap:wrap;padding-top:12px;border-top:1px solid rgba(255,255,255,.06)}
+  .info-row .temp{font-size:.9rem;color:var(--txt);font-family:var(--mono)}
+  .info-row .pdo-info{font-size:.88rem;color:#8fc1ff;background:rgba(88,166,255,.08);border:1px solid rgba(88,166,255,.25);padding:5px 12px;border-radius:3px;font-family:var(--mono)}
 
-  /* ── Chart panel ────────────────────────────────── */
-  .chart-panel{position:relative;padding:8px;height:clamp(200px,28vh,380px);flex-shrink:0}
-  .chart-panel canvas{width:100%;height:100%;display:block}
-  .chart-tooltip{position:absolute;background:#222428ee;color:var(--txt);font-family:var(--mono);font-size:.78rem;padding:6px 10px;border-radius:4px;pointer-events:none;display:none;border:1px solid var(--panel-border);line-height:1.5;white-space:nowrap}
+  /* Controls panel */
+  .controls-panel{padding:14px 18px}
+  .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .ctrl-group{display:flex;align-items:center;gap:8px}
+  .ctrl-sep{width:1px;height:30px;background:rgba(255,255,255,.08);margin:0 10px}
+  .ctrl-label{font-family:var(--sans);font-size:.8rem;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.14em}
+  .volt-input{width:92px;text-align:right}
 
-  /* ── Terminal panel ─────────────────────────────── */
-  .terminal-panel{display:flex;flex-direction:column;min-height:180px;flex:1}
-  .term-log{flex:1;overflow-y:auto;background:var(--deep);border-radius:4px;padding:8px 10px;font-size:.82rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all;min-height:0}
-  .term-log .tx{color:var(--accent)}
-  .term-log .rx{color:#ccc}
-  .term-log .err{color:var(--red)}
-  .term-input{display:flex;gap:6px;margin-top:8px;align-items:center}
-  .term-prompt{color:var(--accent);font-family:var(--mono);font-size:.85rem;padding:0 2px;user-select:none}
+  /* Chart panel */
+  .chart-panel{display:flex;flex-direction:column;height:clamp(240px,32vh,430px);flex-shrink:0}
+  .chart-panel .panel-header{margin-bottom:8px}
+  .chart-head-btns{display:flex;align-items:center}
+  #btnCsv{margin-right:18px}
+  .chart-area{flex:1;position:relative;min-height:0}
+  .chart-area canvas{position:absolute;inset:0;display:block}
+  .chart-tooltip{position:absolute;background:rgba(13,16,20,.96);color:var(--txt);font-family:var(--mono);font-size:.82rem;padding:7px 11px;border-radius:3px;pointer-events:none;display:none;line-height:1.55;white-space:nowrap;box-shadow:0 6px 16px rgba(0,0,0,.55);z-index:5}
+
+  /* Terminal panel */
+  .terminal-panel{display:flex;flex-direction:column;min-height:200px;flex:1}
+  .term-log{flex:1;overflow-y:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all;min-height:0}
+  .term-log .tx{color:#8fc1ff}
+  .term-log .rx{color:#c9d1d9}
+  .term-log .err{color:#ff7b7b}
+  .term-input{display:flex;gap:8px;margin-top:10px;align-items:center}
+  .term-prompt{color:var(--accent);font-family:var(--mono);font-size:.95rem;padding:0 2px;user-select:none}
   .term-input input{flex:1}
 
-  /* ── Firmware update panel ──────────────────────── */
+  /* Firmware update panel */
   .fw-panel{flex-shrink:0}
-  .fw-panel .panel-header{margin-bottom:0;cursor:pointer;user-select:none}
-  .fw-panel .panel-header:hover .panel-title{color:var(--accent)}
-  .fw-chevron{display:inline-block;margin-left:4px;transition:transform .15s}
+  .fw-panel .panel-header{margin-bottom:0;padding-bottom:0;border-bottom:none;cursor:pointer;user-select:none}
+  .fw-panel .panel-header:hover .panel-title{color:var(--txt)}
+  .fw-chevron{display:inline-block;margin-left:6px;transition:transform .15s ease-out;color:var(--faint)}
   .fw-chevron.open{transform:rotate(90deg)}
-  .fw-status{font-size:.75rem;color:var(--muted);font-family:var(--mono)}
-  .fw-body{display:flex;flex-direction:column;gap:10px;margin-top:12px}
-  .fw-drop{border:1px dashed var(--panel-border);border-radius:4px;padding:14px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.8rem;cursor:pointer;transition:border-color .15s,background .15s}
-  .fw-drop:hover,.fw-drop.drag{border-color:var(--accent);background:#4a9eff11}
+  .fw-status{font-size:.8rem;color:var(--muted);font-family:var(--mono)}
+  .fw-body{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+  .fw-drop{border:1px dashed rgba(255,255,255,.18);border-radius:3px;padding:16px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.85rem;cursor:pointer;transition:border-color .15s ease-out,background .15s ease-out}
+  .fw-drop:hover,.fw-drop.drag{border-color:var(--accent);background:rgba(88,166,255,.07)}
   .fw-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  .fw-progress{flex:1;min-width:120px;height:8px;background:var(--deep);border:1px solid var(--panel-border);border-radius:4px;overflow:hidden}
-  .fw-bar{height:100%;width:0;background:var(--accent);transition:width .2s}
-  .fw-pct{font-size:.75rem;color:var(--muted);font-family:var(--mono);min-width:36px;text-align:right}
-  .fw-phase{font-size:.8rem;color:var(--txt);font-family:var(--mono);line-height:1.4}
-  .fw-log{display:none;max-height:90px;overflow-y:auto;background:var(--deep);border-radius:4px;padding:6px 8px;font-size:.72rem;font-family:var(--mono);color:var(--muted);line-height:1.5}
-  .fw-log .err{color:var(--red)}
+  .fw-progress{flex:1;min-width:120px;height:9px;background:var(--deep);border:1px solid rgba(255,255,255,.1);border-radius:2px;overflow:hidden}
+  .fw-bar{height:100%;width:0;background:#3b7fd4;transition:width .2s ease-out}
+  .fw-pct{font-size:.8rem;color:var(--muted);font-family:var(--mono);min-width:40px;text-align:right}
+  .fw-phase{font-size:.85rem;color:var(--txt);font-family:var(--mono);line-height:1.5}
+  .fw-log{display:none;max-height:90px;overflow-y:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:7px 9px;font-size:.78rem;font-family:var(--mono);color:var(--muted);line-height:1.5}
+  .fw-log .err{color:#ff7b7b}
 
-  /* ── PD trace panel ─────────────────────────────── */
+  /* PD trace panel */
   .pd-panel{flex-shrink:0}
-  .pd-panel .panel-header{margin-bottom:0;cursor:pointer;user-select:none}
-  .pd-panel .panel-header:hover .panel-title{color:var(--accent)}
-  .pd-count{font-size:.75rem;color:var(--muted);font-family:var(--mono);text-transform:none;letter-spacing:0;margin-left:8px}
-  .pd-head-btns{display:flex;gap:6px;align-items:center}
-  .pd-log{max-height:220px;overflow-y:auto;overflow-x:auto;background:var(--deep);border-radius:4px;padding:8px 10px;font-size:.78rem;font-family:var(--mono);line-height:1.6;white-space:pre;margin-top:12px}
-  .pd-log .dir-rx{color:var(--txt)}
-  .pd-log .dir-tx{color:var(--accent)}
-  .pd-log .hard{color:var(--red);font-weight:700}
-  .pd-log .meta{color:var(--muted)}
-  .pd-log .ovf{color:var(--muted);font-style:italic}
+  .pd-panel .panel-header{margin-bottom:0;padding-bottom:0;border-bottom:none;cursor:pointer;user-select:none}
+  .pd-panel .panel-header:hover .panel-title{color:var(--txt)}
+  .pd-count{font-size:.78rem;color:var(--faint);font-family:var(--mono);text-transform:none;letter-spacing:0;margin-left:10px;font-weight:400}
+  .pd-head-btns{display:flex;gap:8px;align-items:center}
+  .pd-log{max-height:230px;overflow-y:auto;overflow-x:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.65;white-space:pre;margin-top:14px}
+  .pd-log .dir-rx{color:#c9d1d9}
+  .pd-log .dir-tx{color:#8fc1ff}
+  .pd-log .hard{color:#ff7b7b;font-weight:700}
+  .pd-log .meta{color:var(--faint)}
+  .pd-log .ovf{color:var(--faint);font-style:italic}
 
-  /* ── No serial overlay ──────────────────────────── */
-  .no-serial{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;z-index:999}
-  .no-serial h2{color:var(--accent);font-family:var(--sans)}
-  .no-serial p{color:var(--muted);max-width:400px;text-align:center;font-family:var(--sans)}
+  /* No serial overlay */
+  .no-serial{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px;z-index:999}
+  .no-serial h2{color:var(--accent);font-family:var(--sans);font-weight:600;letter-spacing:.06em}
+  .no-serial p{color:var(--muted);max-width:420px;text-align:center;line-height:1.5}
 
-  /* ── Responsive ─────────────────────────────────── */
-  @media(max-width:800px){
-    .readings{grid-template-columns:1fr 1fr 1fr}
-    .reading .value{font-size:2rem}
-    .reading .unit{font-size:1rem}
-    .chart-panel{height:clamp(160px,25vh,280px)}
+  /* Responsive */
+  @media(max-width:900px){
+    .readings{grid-template-columns:1fr 1fr 1fr;gap:16px}
+    .reading.volt .value{font-size:3rem}
+    .reading.curr .value,.reading.pwr .value{font-size:2rem}
+    .chart-panel{height:clamp(200px,28vh,320px)}
   }
-  @media(max-width:500px){
+  @media(max-width:560px){
     .readings{grid-template-columns:1fr}
-    .reading .value{font-size:1.8rem}
+    .reading.volt .value{font-size:2.8rem}
   }
 </style>
 </head>
@@ -146,11 +196,13 @@
 <div class="header">
   <div class="brand">
     <img src="../Documentation/logo.png" alt="AxxPD">
-    <span class="version">v1.1</span>
+    <span class="version">v1.2</span>
   </div>
   <div class="conn-bar">
-    <div class="status-dot" id="statusDot"></div>
-    <span id="statusText">Disconnected</span>
+    <div class="conn-chip">
+      <div class="status-dot" id="statusDot"></div>
+      <span id="statusText">OFFLINE</span>
+    </div>
     <button id="btnConnect" onclick="toggleConnect()">Connect</button>
   </div>
 </div>
@@ -185,7 +237,10 @@
   <div class="panel controls-panel">
     <div class="controls">
       <div class="ctrl-group">
-        <button class="primary" id="btnOutput" onclick="toggleOutput()">Output OFF</button>
+        <button class="pwr-btn off" id="btnOutput" onclick="toggleOutput()" disabled>
+          <span class="pwr-ind"></span>
+          <span id="btnOutputText">OUTPUT OFF</span>
+        </button>
         <button id="btnLock" onclick="toggleLock()">Unlocked</button>
       </div>
       <div class="ctrl-sep"></div>
@@ -206,8 +261,17 @@
 
   <!-- Chart -->
   <div class="panel chart-panel">
-    <canvas id="chart"></canvas>
-    <div class="chart-tooltip" id="chartTooltip"></div>
+    <div class="panel-header">
+      <span class="panel-title">V / I Monitor</span>
+      <span class="chart-head-btns">
+        <button class="chip-btn" id="btnCsv" onclick="exportCsv()">Export CSV</button>
+        <button class="chip-btn" id="btnPause" onclick="togglePause()">Pause</button>
+      </span>
+    </div>
+    <div class="chart-area">
+      <canvas id="chart"></canvas>
+      <div class="chart-tooltip" id="chartTooltip"></div>
+    </div>
   </div>
 
   <!-- PD trace -->
@@ -215,8 +279,8 @@
     <div class="panel-header" onclick="pdToggle()">
       <span class="panel-title">PD Trace <span class="fw-chevron" id="pdChevron">&#9656;</span><span class="pd-count" id="pdCount"></span></span>
       <span class="pd-head-btns">
-        <button id="pdEnBtn" onclick="event.stopPropagation();pdTraceToggle()" style="padding:3px 10px;font-size:.75rem">Enable</button>
-        <button onclick="event.stopPropagation();pdClear()" style="padding:3px 10px;font-size:.75rem">Clear</button>
+        <button class="chip-btn" id="pdEnBtn" onclick="event.stopPropagation();pdTraceToggle()">Enable</button>
+        <button class="chip-btn" onclick="event.stopPropagation();pdClear()">Clear</button>
       </span>
     </div>
     <div class="pd-log" id="pdLog" style="display:none"></div>
@@ -226,7 +290,7 @@
   <div class="panel terminal-panel">
     <div class="panel-header">
       <span class="panel-title">SCPI Console</span>
-      <button onclick="clearTerminal()" style="padding:3px 10px;font-size:.75rem">Clear</button>
+      <button class="chip-btn" onclick="clearTerminal()">Clear</button>
     </div>
     <div class="term-log" id="termLog"></div>
     <div class="term-input">
@@ -284,6 +348,12 @@ let pdCount = 0, pdTraceOn = false, pdAutoScroll = true;
 let pendingCt = false, pendingList = false;
 let pipePromise = null;
 
+/* Chart pause (frozen display snapshot) + session CSV log */
+let chartPaused = false;
+let pausedVolt = [], pausedCurr = [], pausedTime = [], pausedMarkers = [];
+const sessionLog = [];           // [host ISO ts, V, I, P] per '#S' sample
+const SESSION_LOG_CAP = 40000;   // oldest-dropped
+
 /* ── DOM refs ──────────────────────────────────────────────── */
 const $dot = document.getElementById('statusDot');
 const $stxt = document.getElementById('statusText');
@@ -304,6 +374,8 @@ const $cmd = document.getElementById('cmdInput');
 const $tooltip = document.getElementById('chartTooltip');
 const canvas = document.getElementById('chart');
 const ctx = canvas.getContext('2d');
+const $pauseBtn = document.getElementById('btnPause');
+const $outText = document.getElementById('btnOutputText');
 
 /* ── Terminal auto-scroll state ────────────────────────────── */
 let termAutoScroll = true;
@@ -333,7 +405,7 @@ async function toggleConnect() {
 function setConnected(v) {
   connected = v;
   $dot.classList.toggle('on', v);
-  $stxt.textContent = v ? 'Connected' : 'Disconnected';
+  $stxt.textContent = v ? 'LIVE' : 'OFFLINE';
   $btn.textContent = v ? 'Disconnect' : 'Connect';
   if (!v && pdTraceOn) { pdTraceOn = false; pdUpdateBtn(); } // firmware default is off after reset
   fwUpdateButtons(); // Flash button depends on `connected`
@@ -455,6 +527,8 @@ function parseStream(line) {
   $tntc.innerHTML = 'Board: ' + tntc.toFixed(1) + '&deg;C';
   outputOn = !!out;
   updateOutputBtn();
+  sessionLog.push([new Date().toISOString(), v, i, p]);
+  if (sessionLog.length > SESSION_LOG_CAP) sessionLog.shift();
   pushData(v, i);
 }
 
@@ -505,7 +579,7 @@ function pushData(v, i) {
   voltHist.push(v); currHist.push(i); timeHist.push(now);
   while (voltHist.length > HISTORY_LEN) { voltHist.shift(); currHist.shift(); timeHist.shift(); }
   while (chartMarkers.length && chartMarkers[0].t < timeHist[0]) chartMarkers.shift();
-  chartDirty = true;
+  if (!chartPaused) chartDirty = true; // paused: keep accumulating, don't redraw
 }
 
 function chartLoop() {
@@ -517,149 +591,206 @@ function chartLoop() {
 }
 requestAnimationFrame(chartLoop);
 
+/* Shared chart geometry + cached font stack (draw, hover, crosshair) */
+const CHART_PAD = { l: 64, r: 64, t: 30, b: 34 };
+const MONO_STACK = getComputedStyle(document.body).getPropertyValue('--mono');
+
+function chartRR(x, y, w, h, r) { // rounded-rect path (Chrome 89 lacks ctx.roundRect)
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
 function drawChart() {
   const dpr = window.devicePixelRatio || 1;
   const parent = canvas.parentElement;
-  const w = parent.clientWidth - 16;
-  const h = parent.clientHeight - 16;
+  const w = parent.clientWidth;
+  const h = parent.clientHeight;
   if (w < 50 || h < 50) return;
   canvas.width = w * dpr; canvas.height = h * dpr;
   canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+  // Paused => draw the frozen snapshot; live data keeps accumulating behind it
+  const dVolt = chartPaused ? pausedVolt : voltHist;
+  const dCurr = chartPaused ? pausedCurr : currHist;
+  const dTime = chartPaused ? pausedTime : timeHist;
+  const dMarkers = chartPaused ? pausedMarkers : chartMarkers;
+
   const bgColor = getComputedStyle(document.documentElement).getPropertyValue('--deep').trim();
   ctx.fillStyle = bgColor; ctx.fillRect(0, 0, w, h);
 
-  const pad = { l: 56, r: 56, t: 20, b: 28 };
+  const pad = CHART_PAD;
   const cw = w - pad.l - pad.r, ch = h - pad.t - pad.b;
   if (cw < 20 || ch < 20) return;
 
   // Auto-scale
   let vMin = 0, vMax = 5, iMin = 0, iMax = 1;
-  if (voltHist.length > 0) {
-    vMax = Math.max(5, ...voltHist) * 1.15;
-    iMax = Math.max(0.5, ...currHist) * 1.15;
+  if (dVolt.length > 0) {
+    vMax = Math.max(5, ...dVolt) * 1.15;
+    iMax = Math.max(0.5, ...dCurr) * 1.15;
   }
 
-  const gridColor = '#2a2d33';
   const gridLines = 6;
 
-  // Horizontal grid
-  ctx.strokeStyle = gridColor; ctx.lineWidth = 0.5;
+  // Grid — low-alpha hairlines
+  ctx.strokeStyle = 'rgba(255,255,255,.06)'; ctx.lineWidth = 1;
   for (let j = 0; j <= gridLines; j++) {
     const y = pad.t + ch - (j / gridLines) * ch;
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
   }
-
-  // Vertical grid (every ~10s)
   const vGridCount = 6;
   for (let j = 0; j <= vGridCount; j++) {
     const x = pad.l + (j / vGridCount) * cw;
     ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
   }
+  // Plot frame
+  ctx.strokeStyle = 'rgba(255,255,255,.10)';
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, cw - 1, ch - 1);
 
   // Y labels - voltage (left)
-  ctx.font = '10px ' + getComputedStyle(document.body).getPropertyValue('--mono');
-  ctx.fillStyle = '#f5c542'; ctx.textAlign = 'right';
+  ctx.font = '13px ' + MONO_STACK;
+  ctx.fillStyle = '#f8c842'; ctx.textAlign = 'right';
   for (let j = 0; j <= gridLines; j++) {
     const y = pad.t + ch - (j / gridLines) * ch;
-    ctx.fillText((vMin + (vMax - vMin) * j / gridLines).toFixed(1) + 'V', pad.l - 6, y + 3);
+    ctx.fillText((vMin + (vMax - vMin) * j / gridLines).toFixed(1) + 'V', pad.l - 8, y + 4);
   }
   // Y labels - current (right)
-  ctx.fillStyle = '#e07b39'; ctx.textAlign = 'left';
+  ctx.fillStyle = '#f28a3d'; ctx.textAlign = 'left';
   for (let j = 0; j <= gridLines; j++) {
     const y = pad.t + ch - (j / gridLines) * ch;
-    ctx.fillText((iMin + (iMax - iMin) * j / gridLines).toFixed(2) + 'A', pad.l + cw + 6, y + 3);
+    ctx.fillText((iMin + (iMax - iMin) * j / gridLines).toFixed(2) + 'A', pad.l + cw + 8, y + 4);
   }
 
   // Time labels (dynamic)
-  ctx.fillStyle = '#6a6a80'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#a5aeb8'; ctx.textAlign = 'center';
   const windowSec = HISTORY_LEN * 0.5; // 500ms per sample
   for (let j = 0; j <= vGridCount; j++) {
     const x = pad.l + (j / vGridCount) * cw;
     const sec = Math.round(windowSec - (j / vGridCount) * windowSec);
-    ctx.fillText(sec === 0 ? 'now' : '-' + sec + 's', x, h - 6);
+    ctx.fillText(sec === 0 ? (chartPaused ? 'hold' : 'now') : '-' + sec + 's', x, h - 10);
   }
 
   // Legend
+  ctx.font = '11px ' + MONO_STACK;
   ctx.textAlign = 'left';
-  const legendX = pad.l + 8, legendY = pad.t + 14;
-  ctx.fillStyle = '#f5c542';
-  ctx.fillRect(legendX, legendY - 4, 14, 2);
-  ctx.fillText('Voltage', legendX + 18, legendY);
-  ctx.fillStyle = '#e07b39';
-  ctx.fillRect(legendX + 80, legendY - 4, 14, 2);
-  ctx.fillText('Current', legendX + 98, legendY);
+  const legendX = pad.l + 10, legendY = pad.t + 16;
+  ctx.fillStyle = '#f8c842';
+  ctx.fillRect(legendX, legendY - 4, 16, 3);
+  ctx.fillText('VOLTAGE', legendX + 22, legendY + 1);
+  ctx.fillStyle = '#f28a3d';
+  ctx.fillRect(legendX + 100, legendY - 4, 16, 3);
+  ctx.fillText('CURRENT', legendX + 122, legendY + 1);
 
-  if (voltHist.length < 2) return;
-  const n = voltHist.length;
+  const n = dVolt.length;
+  if (n >= 2) {
+    const drawFill = (data, min, max, color) => {
+      const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ch);
+      grad.addColorStop(0, color + '25');
+      grad.addColorStop(1, color + '03');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(pad.l + (0 / (HISTORY_LEN - 1)) * cw, pad.t + ch);
+      for (let k = 0; k < n; k++) {
+        const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+        const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(pad.l + ((n - 1) / (HISTORY_LEN - 1)) * cw, pad.t + ch);
+      ctx.closePath();
+      ctx.fill();
+    };
 
-  function drawFill(data, min, max, color) {
-    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ch);
-    grad.addColorStop(0, color + '25');
-    grad.addColorStop(1, color + '03');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(pad.l + (0 / (HISTORY_LEN - 1)) * cw, pad.t + ch);
-    for (let k = 0; k < n; k++) {
-      const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
-      const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
-      ctx.lineTo(x, y);
+    const drawLine = (data, min, max, color) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let k = 0; k < n; k++) {
+        const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+        const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
+        k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+
+    drawFill(dVolt, vMin, vMax, '#f8c842');
+    drawFill(dCurr, iMin, iMax, '#f28a3d');
+    drawLine(dVolt, vMin, vMax, '#f8c842');
+    drawLine(dCurr, iMin, iMax, '#f28a3d');
+
+    // Event markers (PD trace / contract events), host-time mapped onto the time axis
+    if (dMarkers.length) {
+      ctx.font = '11px ' + MONO_STACK;
+      ctx.textAlign = 'center';
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      const t0 = dTime[0], tN = dTime[n - 1];
+      let row = 0;
+      for (const mk of dMarkers) {
+        if (mk.t < t0 || mk.t > tN) continue; // outside the visible window
+        let j = 0;
+        while (j < n - 2 && dTime[j + 1] < mk.t) j++;
+        const span = dTime[j + 1] - dTime[j];
+        const k = j + (span > 0 ? (mk.t - dTime[j]) / span : 0);
+        const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+        ctx.strokeStyle = mk.color + '59'; // ~35% alpha
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
+        ctx.fillStyle = mk.color;
+        ctx.fillText(mk.label, x, pad.t + 12 + (row % 2) * 12); // alternate 2 label rows
+        row++;
+      }
+      ctx.setLineDash([]);
     }
-    ctx.lineTo(pad.l + ((n - 1) / (HISTORY_LEN - 1)) * cw, pad.t + ch);
-    ctx.closePath();
-    ctx.fill();
+
+    // Last-value badges pinned at the right end of each trace
+    const xEnd = pad.l + ((n - 1) / (HISTORY_LEN - 1)) * cw;
+    let bvY = pad.t + ch - ((dVolt[n - 1] - vMin) / (vMax - vMin)) * ch;
+    let biY = pad.t + ch - ((dCurr[n - 1] - iMin) / (iMax - iMin)) * ch;
+    if (Math.abs(bvY - biY) < 24) biY = bvY + (biY >= bvY ? 24 : -24);
+    const drawBadge = (text, y, color) => {
+      ctx.font = '600 12px ' + MONO_STACK;
+      const tw = ctx.measureText(text).width;
+      const bw = tw + 14, bh = 19;
+      const bx = Math.min(xEnd + 8, pad.l + cw - bw - 4);
+      const by = Math.min(Math.max(y - bh / 2, pad.t + 2), pad.t + ch - bh - 2);
+      chartRR(bx, by, bw, bh, 2);
+      ctx.fillStyle = color; ctx.fill();
+      ctx.fillStyle = '#0b0d10'; ctx.textAlign = 'left';
+      ctx.fillText(text, bx + 7, by + 14);
+    };
+    drawBadge(dVolt[n - 1].toFixed(3) + ' V', bvY, '#f8c842');
+    drawBadge(dCurr[n - 1].toFixed(3) + ' A', biY, '#f28a3d');
   }
 
-  function drawLine(data, min, max, color) {
-    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    ctx.beginPath();
-    for (let k = 0; k < n; k++) {
-      const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
-      const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
-      k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-  }
-
-  drawFill(voltHist, vMin, vMax, '#f5c542');
-  drawFill(currHist, iMin, iMax, '#e07b39');
-  drawLine(voltHist, vMin, vMax, '#f5c542');
-  drawLine(currHist, iMin, iMax, '#e07b39');
-
-  // Event markers (PD trace / contract events), host-time mapped onto timeHist
-  if (chartMarkers.length && n >= 2) {
-    ctx.font = '9px ' + getComputedStyle(document.body).getPropertyValue('--mono');
-    ctx.textAlign = 'center';
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1;
-    const t0 = timeHist[0], tN = timeHist[n - 1];
-    let row = 0;
-    for (const mk of chartMarkers) {
-      if (mk.t < t0 || mk.t > tN) continue; // outside the visible window
-      let j = 0;
-      while (j < n - 2 && timeHist[j + 1] < mk.t) j++;
-      const span = timeHist[j + 1] - timeHist[j];
-      const k = j + (span > 0 ? (mk.t - timeHist[j]) / span : 0);
-      const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
-      ctx.strokeStyle = mk.color + '59'; // ~35% alpha
-      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
-      ctx.fillStyle = mk.color;
-      ctx.fillText(mk.label, x, pad.t + 9 + (row % 2) * 10); // alternate 2 label rows
-      row++;
-    }
-    ctx.setLineDash([]);
+  // PAUSED tag — display window is frozen
+  if (chartPaused) {
+    ctx.font = '700 12px ' + MONO_STACK;
+    const ptxt = 'PAUSED';
+    const ptw = ctx.measureText(ptxt).width;
+    const pbw = ptw + 18, pbh = 22;
+    const pbx = pad.l + cw - pbw - 10, pby = pad.t + 10;
+    chartRR(pbx, pby, pbw, pbh, 2);
+    ctx.fillStyle = 'rgba(10,12,15,.88)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(248,200,66,.8)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#f8c842'; ctx.textAlign = 'left';
+    ctx.fillText(ptxt, pbx + 9, pby + 15);
   }
 }
 
 /* ── Chart hover tooltip ──────────────────────────────────── */
 canvas.addEventListener('mousemove', (e) => {
-  if (voltHist.length < 2) { $tooltip.style.display = 'none'; return; }
+  // Inspect the displayed window — the frozen snapshot while paused
+  const dVolt = chartPaused ? pausedVolt : voltHist;
+  const dCurr = chartPaused ? pausedCurr : currHist;
+  if (dVolt.length < 2) { $tooltip.style.display = 'none'; return; }
   const rect = canvas.getBoundingClientRect();
   const parent = canvas.parentElement;
-  const w = parent.clientWidth - 16;
-  const h = parent.clientHeight - 16;
-  const pad = { l: 56, r: 56, t: 20, b: 28 };
+  const w = parent.clientWidth;
+  const h = parent.clientHeight;
+  const pad = CHART_PAD;
   const cw = w - pad.l - pad.r;
   const ch = h - pad.t - pad.b;
   const mx = e.clientX - rect.left;
@@ -671,9 +802,9 @@ canvas.addEventListener('mousemove', (e) => {
   }
 
   const frac = (mx - pad.l) / cw;
-  const idx = Math.min(Math.max(Math.round(frac * (HISTORY_LEN - 1)), 0), voltHist.length - 1);
-  const v = voltHist[idx];
-  const i = currHist[idx];
+  const idx = Math.min(Math.max(Math.round(frac * (HISTORY_LEN - 1)), 0), dVolt.length - 1);
+  const v = dVolt[idx];
+  const i = dCurr[idx];
   if (v === undefined) { $tooltip.style.display = 'none'; return; }
 
   $tooltip.innerHTML = v.toFixed(3) + ' V<br>' + i.toFixed(3) + ' A<br>' + (v * i).toFixed(2) + ' W';
@@ -682,10 +813,10 @@ canvas.addEventListener('mousemove', (e) => {
   // Position tooltip, flip if near edge
   const tipW = $tooltip.offsetWidth;
   const tipH = $tooltip.offsetHeight;
-  let tx = e.clientX - rect.left + 12;
-  let ty = e.clientY - rect.top - tipH - 8;
-  if (tx + tipW > w) tx = e.clientX - rect.left - tipW - 12;
-  if (ty < 0) ty = e.clientY - rect.top + 16;
+  let tx = mx + 12;
+  let ty = my - tipH - 8;
+  if (tx + tipW > w) tx = mx - tipW - 12;
+  if (ty < 0) ty = my + 16;
   $tooltip.style.left = tx + 'px';
   $tooltip.style.top = ty + 'px';
 
@@ -706,20 +837,61 @@ let chartHoverIdx = -1;
 const _origDrawChart = drawChart;
 drawChart = function() {
   _origDrawChart();
-  if (chartHoverIdx < 0 || chartHoverIdx >= voltHist.length) return;
+  const dLen = (chartPaused ? pausedVolt : voltHist).length;
+  if (chartHoverIdx < 0 || chartHoverIdx >= dLen) return;
   const parent = canvas.parentElement;
-  const w = parent.clientWidth - 16;
-  const h = parent.clientHeight - 16;
-  const pad = { l: 56, r: 56, t: 20, b: 28 };
+  const w = parent.clientWidth;
+  const h = parent.clientHeight;
+  const pad = CHART_PAD;
   const cw = w - pad.l - pad.r;
   const ch = h - pad.t - pad.b;
   const x = pad.l + (chartHoverIdx / (HISTORY_LEN - 1)) * cw;
-  ctx.strokeStyle = '#ffffff30';
+  ctx.strokeStyle = 'rgba(255,255,255,.25)';
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
   ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
   ctx.setLineDash([]);
 };
+
+/* ── Chart pause + CSV export ─────────────────────────────── */
+function togglePause() {
+  chartPaused = !chartPaused;
+  if (chartPaused) { // freeze the DISPLAYED window; live hist keeps filling
+    pausedVolt = voltHist.slice();
+    pausedCurr = currHist.slice();
+    pausedTime = timeHist.slice();
+    pausedMarkers = chartMarkers.map(m => ({ t: m.t, label: m.label, color: m.color }));
+  }
+  $pauseBtn.textContent = chartPaused ? 'Resume' : 'Pause';
+  $pauseBtn.classList.toggle('active', chartPaused);
+  chartDirty = true; // resume jumps straight back to live
+}
+
+function exportCsv() {
+  if (!sessionLog.length) { logErr('No samples logged yet — connect and stream first.'); return; }
+  const rows = new Array(sessionLog.length);
+  for (let k = 0; k < sessionLog.length; k++) {
+    const r = sessionLog[k];
+    rows[k] = r[0] + ',' + r[1] + ',' + r[2] + ',' + r[3];
+  }
+  const csv = 'timestamp,voltage_V,current_A,power_W\n' + rows.join('\n') + '\n';
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const d = new Date(), p2 = x => String(x).padStart(2, '0');
+  a.download = 'axxpd_log_' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) +
+               '_' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '.csv';
+  a.href = url;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/* Initial axes render + redraw on resize / once webfonts arrive */
+chartDirty = true;
+window.addEventListener('resize', () => { chartDirty = true; });
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { chartDirty = true; });
 
 /* ── Reconnect ─────────────────────────────────────────────── */
 async function attemptReconnect() {
@@ -749,7 +921,7 @@ async function attemptReconnect() {
 
 /* ── Controls ──────────────────────────────────────────────── */
 function updateOutputBtn() {
-  $outBtn.textContent = outputOn ? 'Output ON' : 'Output OFF';
+  $outText.textContent = outputOn ? 'OUTPUT ON' : 'OUTPUT OFF';
   $outBtn.classList.toggle('on', outputOn);
   $outBtn.classList.toggle('off', !outputOn);
 }
@@ -871,21 +1043,21 @@ function pushMarker(label, color) {
   if (timeHist.length) {
     while (chartMarkers.length && chartMarkers[0].t < timeHist[0]) chartMarkers.shift();
   }
-  chartDirty = true;
+  if (!chartPaused) chartDirty = true;
 }
 
 function pdNameMarker(name) {
   const label = PD_MARKER_LABELS[name];
   if (!label) return;
-  pushMarker(label, PD_MARKER_RED[name] ? '#d94f4f' : '#4a9eff'); // --red / --accent
+  pushMarker(label, PD_MARKER_RED[name] ? '#e25555' : '#58a6ff'); // --red / --accent
 }
 
 // '#EVT CONTRACT <desc>' -> contract marker; first voltage-looking token as label
 function evtMarker(line) {
   if (!line.startsWith('#EVT CONTRACT')) return;
-  if (line.slice(13).trim() === 'NONE') { pushMarker('LOST', '#d94f4f'); return; } // --red: contract lost
+  if (line.slice(13).trim() === 'NONE') { pushMarker('LOST', '#e25555'); return; } // --red: contract lost
   const m = line.slice(13).match(/(\d+(?:\.\d+)?)\s*V\b/i);
-  pushMarker(m ? m[1] + 'V' : 'CT', '#f5c542'); // --volt
+  pushMarker(m ? m[1] + 'V' : 'CT', '#f8c842'); // --volt
 }
 
 function parsePdTrace(line) {
@@ -1036,6 +1208,7 @@ function fwLog(msg, isErr) {
 function fwUpdateButtons() {
   $fwFlashBtn.disabled = !(connected && fwFileInfo && !fwUpdating && !updaterActive);
   $btn.disabled = fwUpdating || updaterActive;
+  $outBtn.disabled = !connected || updaterActive;
   $cmd.disabled = updaterActive;
   $pdEnBtn.disabled = updaterActive; // no pdtrace traffic during a firmware update
 }
@@ -1292,7 +1465,7 @@ async function fwFlash() {
     }
     await fwSleep(300); // device resets right after +FWUP
     await fwCloseAppPort();
-    $stxt.textContent = 'Updating firmware';
+    $stxt.textContent = 'UPDATING';
     await fwRunSession();
   } catch (e) {
     // Once 'fwup' is out the device resets into the bootloader no matter
@@ -1321,7 +1494,7 @@ async function fwRetry() {
   try {
     await fwCloseBlPort();  // in case a previous session left the port half-open
     await fwCloseAppPort();
-    $stxt.textContent = 'Updating firmware';
+    $stxt.textContent = 'UPDATING';
     await fwRunSession();   // device is already in bootloader — skip fwup
   } catch (e) {
     await fwFail(e);
@@ -1409,7 +1582,7 @@ async function fwFail(e) {
   const cancelled = fwCancelRequested || (e && e.message === 'cancelled');
   fwUpdating = false;
   try { await fwCloseBlPort(); } catch {}
-  $stxt.textContent = 'Disconnected';
+  $stxt.textContent = 'OFFLINE';
   if (fwStep === 'restart') {
     // Past +BOOT the image is flashed and verified — the device is running
     // the new app, it just never re-enumerated for us. Retry would send
