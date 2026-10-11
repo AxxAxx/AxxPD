@@ -52,7 +52,7 @@
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 
   /* Header */
-  .header{display:flex;align-items:center;justify-content:space-between;padding:11px 20px;background:linear-gradient(180deg,#15181d,#111419);border-bottom:1px solid var(--hairline);flex-shrink:0}
+  .header{display:flex;align-items:center;justify-content:space-between;padding:5px 16px;background:linear-gradient(180deg,#15181d,#111419);border-bottom:1px solid var(--hairline);flex-shrink:0}
   .brand{display:flex;align-items:center;gap:12px}
   .brand img{height:44px;filter:invert(1) brightness(.92)}
   .brand .version{font-size:.78rem;color:var(--muted);font-family:var(--mono);letter-spacing:.06em;border:1px solid var(--hairline);background:rgba(255,255,255,.03);padding:2px 8px;border-radius:2px}
@@ -96,9 +96,25 @@
   .panel-title{font-family:var(--disp);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.18em;font-weight:600;display:flex;align-items:center}
   .panel-title::before{content:'';display:inline-block;width:4px;height:13px;background:var(--accent);margin-right:10px}
 
+  /* Collapsible panel headers (generic, keyboard-accessible) */
+  .collapse-head{cursor:pointer;user-select:none}
+  .collapse-head:hover .panel-title{color:var(--txt)}
+  .collapse-head:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .panel.collapsed>.panel-header{margin-bottom:0;padding-bottom:0;border-bottom:none}
+  .panel.collapsed{height:auto!important;min-height:0;resize:none}
+
+  /* Resizable areas: make Chrome's corner grip visible on the dark theme */
+  .term-log::-webkit-resizer,.pd-log::-webkit-resizer,.chart-panel::-webkit-resizer{
+    background:linear-gradient(135deg,transparent 0 55%,rgba(255,255,255,.28) 55% 65%,transparent 65% 75%,rgba(255,255,255,.28) 75% 85%,transparent 85%);
+  }
+
   /* Readings panel — voltage is the hero */
   .readings-panel{padding:18px 22px 14px}
-  .readings{display:grid;grid-template-columns:1.6fr 1fr 1fr;gap:24px;align-items:end}
+  /* Subgrid keeps label / value / SET rows of all three readouts on shared lines at any
+     window width (Chrome/Edge-only tool, subgrid is safe); values bottom-align ≈ baseline. */
+  .readings{display:grid;grid-template-columns:1.6fr 1fr 1fr;column-gap:24px;align-items:start}
+  .reading{display:grid;grid-template-rows:subgrid;grid-row:span 3;align-content:start}
+  .reading .value{align-self:end}
   .reading .label{font-family:var(--sans);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.22em;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:9px}
   .reading .label::before{content:'';width:18px;height:3px;background:var(--faint);flex-shrink:0}
   .reading.volt .label::before{background:var(--volt)}
@@ -124,7 +140,7 @@
   .volt-input{width:92px;text-align:right}
 
   /* Chart panel */
-  .chart-panel{display:flex;flex-direction:column;height:clamp(240px,32vh,430px);flex-shrink:0}
+  .chart-panel{display:flex;flex-direction:column;height:clamp(240px,32vh,430px);min-height:200px;resize:vertical;overflow:hidden;flex-shrink:0}
   .chart-panel .panel-header{margin-bottom:8px}
   .chart-head-btns{display:flex;align-items:center}
   #btnCsv{margin-right:18px}
@@ -133,8 +149,8 @@
   .chart-tooltip{position:absolute;background:rgba(13,16,20,.96);color:var(--txt);font-family:var(--mono);font-size:.82rem;padding:7px 11px;border-radius:3px;pointer-events:none;display:none;line-height:1.55;white-space:nowrap;box-shadow:0 6px 16px rgba(0,0,0,.55);z-index:5}
 
   /* Terminal panel */
-  .terminal-panel{display:flex;flex-direction:column;min-height:200px;flex:1}
-  .term-log{flex:1;overflow-y:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all;min-height:0}
+  .terminal-panel{flex-shrink:0}
+  .term-log{height:300px;min-height:120px;max-height:80vh;resize:vertical;overflow-y:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all}
   .term-log .tx{color:#8fc1ff}
   .term-log .rx{color:#c9d1d9}
   .term-log .err{color:#ff7b7b}
@@ -166,7 +182,7 @@
   .pd-panel .panel-header:hover .panel-title{color:var(--txt)}
   .pd-count{font-size:.78rem;color:var(--faint);font-family:var(--mono);text-transform:none;letter-spacing:0;margin-left:10px;font-weight:400}
   .pd-head-btns{display:flex;gap:8px;align-items:center}
-  .pd-log{max-height:230px;overflow-y:auto;overflow-x:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.65;white-space:pre;margin-top:14px}
+  .pd-log{height:230px;min-height:80px;max-height:75vh;resize:vertical;overflow-y:auto;overflow-x:auto;background:var(--deep);border:1px solid rgba(255,255,255,.05);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.65;white-space:pre;margin-top:14px}
   .pd-log .dir-rx{color:#c9d1d9}
   .pd-log .dir-tx{color:#8fc1ff}
   .pd-log .hard{color:#ff7b7b;font-weight:700}
@@ -186,7 +202,7 @@
     .chart-panel{height:clamp(200px,28vh,320px)}
   }
   @media(max-width:560px){
-    .readings{grid-template-columns:1fr}
+    .readings{grid-template-columns:1fr;row-gap:14px}
     .reading.volt .value{font-size:2.8rem}
   }
 </style>
@@ -196,7 +212,7 @@
 <div class="header">
   <div class="brand">
     <img src="../Documentation/logo.png" alt="AxxPD">
-    <span class="version">v1.2</span>
+    <span class="version" title="Dashboard (GUI) version — firmware version shows in the console via *IDN?">GUI v1.2</span>
   </div>
   <div class="conn-bar">
     <div class="conn-chip">
@@ -209,33 +225,41 @@
 
 <div class="main">
   <!-- Readings -->
-  <div class="panel readings-panel">
-    <div class="readings">
-      <div class="reading volt">
-        <div class="label">Voltage</div>
-        <div class="value" id="vVal">--.---<span class="unit">V</span></div>
-        <div class="set-val" id="vSet">SET --.- V</div>
-      </div>
-      <div class="reading curr">
-        <div class="label">Current</div>
-        <div class="value" id="iVal">--.---<span class="unit">A</span></div>
-        <div class="set-val" id="iSet">SET --.- A</div>
-      </div>
-      <div class="reading pwr">
-        <div class="label">Power</div>
-        <div class="value" id="pVal">--.--<span class="unit">W</span></div>
-      </div>
+  <div class="panel readings-panel" id="readingsPanel">
+    <div class="panel-header collapse-head" id="readingsHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('readings')" onkeydown="collapseHeadKey(event,'readings')">
+      <span class="panel-title">Readings <span class="fw-chevron open" id="readingsChevron">&#9656;</span></span>
     </div>
-    <div class="info-row">
-      <span class="temp" id="tempDie">INA228: --.-&deg;C</span>
-      <span class="temp" id="tempNtc">Board: --.-&deg;C</span>
-      <span class="pdo-info" id="pdoInfo">No contract</span>
+    <div id="readingsBody">
+      <div class="readings">
+        <div class="reading volt">
+          <div class="label">Voltage</div>
+          <div class="value" id="vVal">--.---<span class="unit">V</span></div>
+          <div class="set-val" id="vSet">SET --.- V</div>
+        </div>
+        <div class="reading curr">
+          <div class="label">Current</div>
+          <div class="value" id="iVal">--.---<span class="unit">A</span></div>
+          <div class="set-val" id="iSet">SET --.- A</div>
+        </div>
+        <div class="reading pwr">
+          <div class="label">Power</div>
+          <div class="value" id="pVal">--.--<span class="unit">W</span></div>
+        </div>
+      </div>
+      <div class="info-row">
+        <span class="temp" id="tempDie">INA228: --.-&deg;C</span>
+        <span class="temp" id="tempNtc">Board: --.-&deg;C</span>
+        <span class="pdo-info" id="pdoInfo">No contract</span>
+      </div>
     </div>
   </div>
 
   <!-- Controls -->
-  <div class="panel controls-panel">
-    <div class="controls">
+  <div class="panel controls-panel" id="controlsPanel">
+    <div class="panel-header collapse-head" id="controlsHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('controls')" onkeydown="collapseHeadKey(event,'controls')">
+      <span class="panel-title">Controls <span class="fw-chevron open" id="controlsChevron">&#9656;</span></span>
+    </div>
+    <div class="controls" id="controlsBody">
       <div class="ctrl-group">
         <button class="pwr-btn off" id="btnOutput" onclick="toggleOutput()" disabled>
           <span class="pwr-ind"></span>
@@ -260,23 +284,23 @@
   </div>
 
   <!-- Chart -->
-  <div class="panel chart-panel">
-    <div class="panel-header">
-      <span class="panel-title">V / I Monitor</span>
+  <div class="panel chart-panel" id="chartPanel">
+    <div class="panel-header collapse-head" id="chartHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('chart')" onkeydown="collapseHeadKey(event,'chart')">
+      <span class="panel-title">V / I Monitor <span class="fw-chevron open" id="chartChevron">&#9656;</span></span>
       <span class="chart-head-btns">
-        <button class="chip-btn" id="btnCsv" onclick="exportCsv()">Export CSV</button>
-        <button class="chip-btn" id="btnPause" onclick="togglePause()">Pause</button>
+        <button class="chip-btn" id="btnCsv" onclick="event.stopPropagation();exportCsv()">Export CSV</button>
+        <button class="chip-btn" id="btnPause" onclick="event.stopPropagation();togglePause()">Pause</button>
       </span>
     </div>
-    <div class="chart-area">
+    <div class="chart-area" id="chartBody">
       <canvas id="chart"></canvas>
       <div class="chart-tooltip" id="chartTooltip"></div>
     </div>
   </div>
 
   <!-- PD trace -->
-  <div class="panel pd-panel">
-    <div class="panel-header" onclick="pdToggle()">
+  <div class="panel pd-panel" id="pdPanel">
+    <div class="panel-header collapse-head" id="pdHead" tabindex="0" role="button" aria-expanded="false" onclick="pdToggle()" onkeydown="collapseHeadKey(event,'pd')">
       <span class="panel-title">PD Trace <span class="fw-chevron" id="pdChevron">&#9656;</span><span class="pd-count" id="pdCount"></span></span>
       <span class="pd-head-btns">
         <button class="chip-btn" id="pdEnBtn" onclick="event.stopPropagation();pdTraceToggle()">Enable</button>
@@ -287,22 +311,24 @@
   </div>
 
   <!-- Terminal -->
-  <div class="panel terminal-panel">
-    <div class="panel-header">
-      <span class="panel-title">SCPI Console</span>
-      <button class="chip-btn" onclick="clearTerminal()">Clear</button>
+  <div class="panel terminal-panel" id="termPanel">
+    <div class="panel-header collapse-head" id="termHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('term')" onkeydown="collapseHeadKey(event,'term')">
+      <span class="panel-title">SCPI Console <span class="fw-chevron open" id="termChevron">&#9656;</span></span>
+      <button class="chip-btn" onclick="event.stopPropagation();clearTerminal()">Clear</button>
     </div>
-    <div class="term-log" id="termLog"></div>
-    <div class="term-input">
-      <span class="term-prompt">&gt;</span>
-      <input type="text" id="cmdInput" placeholder="Type command... (Enter to send)" onkeydown="handleCmdKey(event)">
-      <button onclick="sendCmd()">Send</button>
+    <div id="termBody">
+      <div class="term-log" id="termLog"></div>
+      <div class="term-input">
+        <span class="term-prompt">&gt;</span>
+        <input type="text" id="cmdInput" placeholder="Type command... (Enter to send)" onkeydown="handleCmdKey(event)">
+        <button onclick="sendCmd()">Send</button>
+      </div>
     </div>
   </div>
 
   <!-- Firmware update -->
-  <div class="panel fw-panel">
-    <div class="panel-header" onclick="fwToggle()">
+  <div class="panel fw-panel" id="fwPanel">
+    <div class="panel-header collapse-head" id="fwHead" tabindex="0" role="button" aria-expanded="false" onclick="fwToggle()" onkeydown="collapseHeadKey(event,'fw')">
       <span class="panel-title">Firmware Update <span class="fw-chevron" id="fwChevron">&#9656;</span></span>
       <span class="fw-status" id="fwStatus"></span>
     </div>
@@ -841,6 +867,7 @@ drawChart = function() {
   const parent = canvas.parentElement;
   const w = parent.clientWidth;
   const h = parent.clientHeight;
+  if (w < 50 || h < 50) return; // hidden/collapsed chart — base draw bailed too
   const pad = CHART_PAD;
   const cw = w - pad.l - pad.r;
   const ch = h - pad.t - pad.b;
@@ -1104,12 +1131,7 @@ function pdAppendRow(...spans) {
   $pdCount.textContent = pdCount > 0 ? pdCount + ' msgs' : '';
 }
 
-function pdToggle() {
-  const open = $pdLog.style.display === 'none';
-  $pdLog.style.display = open ? '' : 'none';
-  $pdChevron.classList.toggle('open', open);
-  if (open) $pdLog.scrollTop = $pdLog.scrollHeight; // rows appended while collapsed couldn't scroll
-}
+function pdToggle() { collapseToggle('pd'); } // generic collapse; expand re-scrolls (onExpand)
 
 function pdUpdateBtn() { $pdEnBtn.textContent = pdTraceOn ? 'Disable' : 'Enable'; }
 
@@ -1180,11 +1202,7 @@ function hex8(x) { return (x >>> 0).toString(16).padStart(8, '0'); }
 function fwSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 /* ── Updater UI helpers ───────────────────────────────────── */
-function fwToggle() {
-  const open = $fwBody.style.display === 'none';
-  $fwBody.style.display = open ? '' : 'none';
-  $fwChevron.classList.toggle('open', open);
-}
+function fwToggle() { collapseToggle('fw'); } // generic collapse
 
 function fwSetPhase(text, pct) {
   $fwPhase.textContent = text;
@@ -1623,6 +1641,106 @@ async function fwCancel() {
   fwUiBusy(false);
   $fwRetryBtn.style.display = '';
   fwSetPhase('Update abandoned. Power-cycling returns the device to the previous firmware only if the app is still intact — after an interrupted flash it waits in update mode until a successful update. Click Retry to flash again.', null);
+}
+
+/* ── Collapsible panels (generic) ──────────────────────────── */
+// One mechanism for all six panels; pdToggle()/fwToggle() delegate here.
+// Headers are real tab stops (tabindex=0, role=button): Enter/Space toggles.
+// State persists in localStorage; HTML inline display is the default
+// (PD trace + Firmware Update start collapsed, the rest expanded).
+const COLLAPSE = {
+  readings: { panel: 'readingsPanel', head: 'readingsHead', body: 'readingsBody', chev: 'readingsChevron' },
+  controls: { panel: 'controlsPanel', head: 'controlsHead', body: 'controlsBody', chev: 'controlsChevron' },
+  chart:    { panel: 'chartPanel', head: 'chartHead', body: 'chartBody', chev: 'chartChevron',
+              onExpand: () => { chartDirty = true; } },           // drawing no-ops while hidden
+  pd:       { panel: 'pdPanel', head: 'pdHead', body: 'pdLog', chev: 'pdChevron',
+              onExpand: () => { $pdLog.scrollTop = $pdLog.scrollHeight; } }, // rows appended while collapsed couldn't scroll
+  term:     { panel: 'termPanel', head: 'termHead', body: 'termBody', chev: 'termChevron',
+              onExpand: () => { $log.scrollTop = $log.scrollHeight; } },
+  fw:       { panel: 'fwPanel', head: 'fwHead', body: 'fwBody', chev: 'fwChevron' },
+};
+for (const key in COLLAPSE) {
+  const c = COLLAPSE[key];
+  c.$panel = document.getElementById(c.panel);
+  c.$head = document.getElementById(c.head);
+  c.$body = document.getElementById(c.body);
+  c.$chev = document.getElementById(c.chev);
+}
+
+function collapseSet(key, collapsed, persist) {
+  const c = COLLAPSE[key];
+  c.$panel.classList.toggle('collapsed', collapsed);
+  c.$body.style.display = collapsed ? 'none' : '';
+  c.$chev.classList.toggle('open', !collapsed);
+  c.$head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  if (persist) { try { localStorage.setItem('axxpd.col.' + key, collapsed ? '1' : '0'); } catch {} }
+  if (!collapsed && c.onExpand) c.onExpand();
+}
+
+function collapseToggle(key) {
+  collapseSet(key, !COLLAPSE[key].$panel.classList.contains('collapsed'), true);
+}
+
+// Inline onkeydown on the headers. Key events from the header's own buttons
+// (Enable/Clear/Pause/CSV) bubble through here with target !== currentTarget
+// and must not toggle the panel.
+function collapseHeadKey(e, key) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); collapseToggle(key); }
+}
+
+function collapseRestore() {
+  for (const key in COLLAPSE) {
+    const c = COLLAPSE[key];
+    let collapsed = c.$body.style.display === 'none'; // markup default
+    try {
+      const s = localStorage.getItem('axxpd.col.' + key);
+      if (s === '0' || s === '1') collapsed = (s === '1');
+    } catch {}
+    collapseSet(key, collapsed, false);
+  }
+}
+collapseRestore();
+
+/* ── Resizable areas: persist dragged heights ──────────────── */
+// The three native resize:vertical elements. Restored values are re-clamped
+// to [min, maxFrac*viewport] so a stale value can't pin a log off-screen.
+const RESIZE_SAVE = [
+  { el: $log,   key: 'termLog',    colKey: 'term',  min: 120, maxFrac: 0.80 },
+  { el: $pdLog, key: 'pdLog',      colKey: 'pd',    min: 80,  maxFrac: 0.75 },
+  { el: COLLAPSE.chart.$panel, key: 'chartPanel', colKey: 'chart', min: 200, maxFrac: 0.90 },
+];
+
+function resizeRestore() {
+  const vh = window.innerHeight || 800;
+  for (const r of RESIZE_SAVE) {
+    try {
+      const v = parseFloat(localStorage.getItem('axxpd.h.' + r.key));
+      if (isFinite(v) && v > 0)
+        r.el.style.height = Math.round(Math.min(Math.max(v, r.min), vh * r.maxFrac)) + 'px';
+    } catch {}
+  }
+}
+resizeRestore();
+
+let resizeSaveTimer = null;
+function resizeSaveFlush() {
+  resizeSaveTimer = null;
+  for (const r of RESIZE_SAVE) {
+    if (COLLAPSE[r.colKey].$panel.classList.contains('collapsed')) continue; // header-only height — not a user size
+    const h = r.el.offsetHeight;
+    if (!h) continue; // hidden — never persist 0
+    try { localStorage.setItem('axxpd.h.' + r.key, String(h)); } catch {}
+  }
+}
+if (typeof ResizeObserver === 'function') {
+  const ro = new ResizeObserver((entries) => {
+    // drawChart reads parent.clientWidth/Height every frame — a dirty flag is enough
+    for (const en of entries) if (en.target === COLLAPSE.chart.$panel) chartDirty = true;
+    if (resizeSaveTimer) clearTimeout(resizeSaveTimer);
+    resizeSaveTimer = setTimeout(resizeSaveFlush, 400); // debounce the localStorage writes
+  });
+  for (const r of RESIZE_SAVE) ro.observe(r.el);
 }
 </script>
 </body>
