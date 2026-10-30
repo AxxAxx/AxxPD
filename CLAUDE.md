@@ -14,23 +14,67 @@ to `reboot` first.
 ## CURRENT STATUS — read this first (2026-10-30, single branch `main`)
 
 **Branches consolidated to ONE `main`** (was `rev1_4_ready`; `hardware_1_4` / `shunt-3m4` / old
-`main` were merged and deleted). `main` is the production firmware: INA310 latch tier + dV-progress
-+ 3.5 mΩ cal (`AXXPD_SHUNT_OHMS 0.0035f`) + the **fix-4 `FAULT_VOUT_LOST` watchdog**
-(output-collapse backstop, "Output lost" / CLI `VOUT_LOST`). Built `0x5B750D6E` / 204736 B,
-**flashed 2026-10-30**.
+`main` merged and deleted; **`pd-trace` merged in** — PD message trace + dashboard v1.3 with CSV
+export/themes/resizable panels; `exp-fast-retry` discarded). `main` is the production firmware:
+INA310 latch tier + dV-progress + 3.5 mΩ cal (`AXXPD_SHUNT_OHMS 0.0035f`) + the **fix-4
+`FAULT_VOUT_LOST` watchdog** (output-collapse backstop, "Output lost" / CLI `VOUT_LOST`),
+flashed 2026-10-30.
 
 **Hardware = PRODUCTION-VERIFIED (per Axel, 2026-10-30):** rev-1.4 board with the INA310 CMPOUT
 pull-up reworked to **1.5 kΩ**, **R36 = 5.62 k**, **R5 = 3.5 mΩ single shunt**, and **C11 = 1 nF /
 100 V** (100 V part — **48 V EPR is OK**; the earlier "no 48 V on this unit" 50 V-X7R limit no longer
 applies).
 
-**OPEN known-issue (2026-10-30):** a moderate OVERLOAD (e.g. 9 V into 1 Ω = 9 A on a 9 V/3 A charger,
-3× over) browns out + reboots (BOR, proven via RAM-sentinel SWD test). It sits in a dead zone — above
-the 5.5 A sw-OCP (the charger current-limits *below* it, so OCP never fires) and below the ~13 A fast
-tiers. Fix = enforce the INA228 OCP at the negotiated contract current for fixed PDOs (NOT yet
-implemented; wants advisor + review-panel). Full detail: memory `project_overload_brownout_2026_10_30`.
+**OVERLOAD-BROWNOUT fix (2026-10-30, advisor-reviewed):** a moderate OVERLOAD (e.g. 9 V into 1 Ω =
+9 A on a 9 V/3 A charger, 3× over) browns out + reboots (BOR, proven via RAM-sentinel SWD test) — a
+dead zone above the 5.5 A sw-OCP (charger current-limits *below* it) and below the ~13 A fast tiers.
+The overload shows as a VOLTAGE SAG, not overcurrent (so a current-OCP-at-contract is the WRONG
+detector — it would nuisance-trip at legitimate full load). Fix = tune the `FAULT_VOUT_LOST` sag
+watchdog: add a current conjunction (VOUT < thr AND I ≥ 0.9 × contract_A) + depth-graded dwell
+(<25 % of contract → ~30 ms; 25-40 % → ~150-200 ms), fixed PDOs only. **Residual limit (document,
+not a bug):** a full VBUS→0 hard-reset browns out the MCU before any firmware can sample — only an
+LM5166-VIN hold-up cap (board spin) touches that case; you cannot draw 3× a charger's rating. Full
+detail: memory `project_overload_brownout_2026_10_30`.
 
 ---
+
+## Feature: PD message trace + dashboard v1.3 (merged into `main` from `pd-trace`, 2026-10-11)
+
+**FLASHED + verified on the bench unit (17/17 live checks):** `pdtrace on|off`
+streams every PD message (except GoodCRC) as `#PD <t_ms> <RX|TX> <SOP|SOPP> <hdr> <NAME>
+<ndo>[ <do0>]` lines (+ `HARDRESET`/`OVF` variants); full format in
+`Documentation/AxxPD_Command_Reference.md`. Architecture: 32-entry PRIMASK-guarded ring fed
+from the UCPD ISR (RX tap AFTER the GoodCRC fast path), `req_transmit()` (tap after the last
+abort path — no phantom TX lines), cable-emu VDM TX and both hard-reset paths; drained in
+`cli_poll()` ≤4 lines/pass via `CDC_Transmit_Blocking(..,20)` hooked into the shared
+`s_cdc_tx_stalls` watchdog (wedged host ⇒ 2 ms probes, lines drop + count, PD timing safe).
+Default OFF, not persisted, **auto-disables on DTR drop** (`CDC_HostDtr()` accessor in
+usbd_cdc_if.c USER CODE block) so Python tools never see `#PD` chatter. Dashboard v1.1:
+PD Trace collapsible panel (enable toggle + clear, 400-row cap, textContent-only) and chart
+markers (REQ/ACC/REJ/RDY/EPR/EREQ/SRST/HRST/ALRT + contract `#EVT` markers incl. red LOST on
+CONTRACT NONE) interpolated onto the time axis by host arrival time. **Dashboard v1.2
+(2026-10-11, same day): full industrial-modern redesign** — IBM Plex Sans chrome + JetBrains
+Mono data + Chakra Petch silkscreen headers (Google Fonts, offline-degradable), matte
+machined surfaces (no glows, border-OR-shadow depth grammar, 2-3px radii), raised type scale
+(hero 4.5rem voltage, 13px+ axis ticks, muted text ≥4.5:1), instrument-style OUTPUT pill
+(disabled when disconnected — also fixes an old label-desync), **graph PAUSE** (frozen window,
+live buffers keep filling, tooltip inspects frozen data) and **CSV session export**
+(40k-sample log, header row). Design pass guided by the frontend-design skill + the
+Impeccable rule set (repo cloned read-only; full plugin not installed). **v1.3 (same day):**
+dark/LIGHT THEME (all colors as CSS tokens on :root[data-theme], canvas palette re-read via
+refreshPalette(), chart markers store semantic keys not colors, sun/moon header toggle,
+localStorage + prefers-color-scheme, pre-paint boot script); ALL panels collapsible
+(keyboard-accessible, persisted) + term/pd logs and chart panel drag-RESIZABLE (persisted);
+readouts aligned via subgrid; responsive breakpoints 560/640/700/900/1680px; header slimmed;
+"GUI v1.3" version chip (decoupled from fw version). Harness grew to 35/35; WCAG contrast
+computed for both themes (light hero V = #8f6d00 to clear 4.5:1). Still pending: eyes-on
+browser check in both themes at several widths. Files:
+`ucpd_driver.h/.cpp`, `cli.cpp`, `usbd_cdc_if.c/h`, `Tools/AxxPD_Dashboard.html`. Both make
+configs build clean (app 207080 B ≈ 88 % of 230 KB). Self-test after flash: 50/53 — the 3
+fails are all "28 V measures 23.09 V" and reproduce IDENTICALLY on the pre-feature binary
+(A/B tested 2026-10-11): a bench charger/cable condition, NOT a firmware regression —
+re-test 28 V after replugging the charger alone. Not browser-tested: the dashboard panel was
+verified headless (node vm harness, 15/15 against live-captured lines); eyes-on check pending.
 
 ## STATUS 2026-10-10 (historical — pre-consolidation branch structure + ECO detail)
 

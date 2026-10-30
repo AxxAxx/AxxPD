@@ -4,127 +4,374 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AxxPD Dashboard</title>
+<script data-boot>/* Apply the stored theme BEFORE first paint (no flash-of-wrong-theme). */
+(function(){var t=null;try{t=localStorage.getItem('axxpd.theme')}catch(e){}
+if(t!=='dark'&&t!=='light'){t='dark'} /* always start dark unless the user chose light */
+document.documentElement.setAttribute('data-theme',t)})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   *{margin:0;padding:0;box-sizing:border-box}
-  :root{
-    --bg:#111214;
-    --panel:#1c1e22;
-    --panel-border:#2a2d33;
-    --accent:#4a9eff;
-    --volt:#f5c542;
-    --curr:#e07b39;
-    --pwr:#5dbf8a;
-    --red:#d94f4f;
-    --grn:#5dbf8a;
-    --txt:#d6d6d6;
-    --muted:#6a6a80;
-    --deep:#0d0e10;
-    --sans:system-ui,-apple-system,'Segoe UI',sans-serif;
-    --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Consolas,monospace;
+  /* ── Theme tokens ──────────────────────────────────────────
+     Single source of truth for CSS AND canvas: refreshPalette() in the
+     script reads the semantic + --chart-* tokens off :root on theme change.
+     Dark values are the original v1.2 palette, unchanged. */
+  :root, :root[data-theme="dark"]{
+    color-scheme:dark;
+    --bg:#0b0d10;
+    --grid-line:rgba(255,255,255,.013);
+    --header-grad:linear-gradient(180deg,#15181d,#111419);
+    --panel-grad:linear-gradient(180deg,#181b20,#14171c);
+    --hairline:rgba(255,255,255,.07);
+    --hairline2:rgba(255,255,255,.06);
+    --deep:#0a0c0f;
+    --accent:#58a6ff;
+    --volt:#f8c842;
+    --curr:#f28a3d;
+    --pwr:#3fcf8e;
+    --red:#e25555;
+    --grn:#3fcf8e;
+    --txt:#e8eaed;
+    --muted:#98a2b3;
+    --faint:#707b89;
+    --chip-bg:rgba(255,255,255,.03);
+    --logo-filter:invert(1) brightness(.92);
+    --dis-opacity:.5;
+    --btn-grad:linear-gradient(180deg,#1c2026,#171a20);
+    --btn-border:rgba(255,255,255,.12);
+    --btn-hover-grad:linear-gradient(180deg,#20252d,#1a1e25);
+    --btn-dis-bg:#15181d;
+    --btn-dis-border:rgba(255,255,255,.06);
+    --pri-border:rgba(88,166,255,.6);
+    --pri-grad:linear-gradient(180deg,#2b61ac,#234f8e);
+    --pri-txt:#eaf2ff;
+    --pri-hover-border:#79b4f7;
+    --pri-hover-grad:linear-gradient(180deg,#3069ba,#265699);
+    --dng-border:rgba(226,85,85,.55);
+    --dng-act-grad:linear-gradient(180deg,#a93c3c,#8a3030);
+    --dng-act-txt:#fff;
+    --chipa-grad:linear-gradient(180deg,#eec04a,#d6a532);
+    --chipa-border:#f3c64d;
+    --chipa-txt:#201803;
+    --chipa-hover-border:#f8d87a;
+    --chipa-hover-grad:linear-gradient(180deg,#f2c651,#dcab38);
+    --pwrb-border:rgba(255,255,255,.16);
+    --pwrb-grad:linear-gradient(180deg,#1c2026,#15181d);
+    --pwrb-ind:#3c434d;
+    --pwrb-off-ind:#7a2a2a;
+    --pwrb-off-hover-border:rgba(255,255,255,.34);
+    --pwrb-off-hover-grad:linear-gradient(180deg,#20252d,#181b21);
+    --pwrb-on-grad:linear-gradient(180deg,#31b87c,#249c66);
+    --pwrb-on-border:#5fdfa4;
+    --pwrb-on-txt:#04291a;
+    --pwrb-on-ind:#eafff4;
+    --pwrb-on-hover-border:#8aefc0;
+    --pwrb-on-hover-grad:linear-gradient(180deg,#36c285,#28a66d);
+    --ctrl-sep:rgba(255,255,255,.08);
+    --well-border:rgba(255,255,255,.05);
+    --well-shadow:none;
+    --tooltip-bg:rgba(13,16,20,.96);
+    --tooltip-shadow:0 6px 16px rgba(0,0,0,.55);
+    --log-tx:#8fc1ff;
+    --log-rx:#c9d1d9;
+    --log-err:#ff7b7b;
+    --pdo-txt:#8fc1ff;
+    --pdo-bg:rgba(88,166,255,.08);
+    --pdo-border:rgba(88,166,255,.25);
+    --fw-drop-border:rgba(255,255,255,.18);
+    --fw-drag-bg:rgba(88,166,255,.07);
+    --fw-prog-border:rgba(255,255,255,.1);
+    --fw-bar:#3b7fd4;
+    --resizer:rgba(255,255,255,.28);
+    --chart-grid:rgba(255,255,255,.06);
+    --chart-frame:rgba(255,255,255,.10);
+    --chart-tick:#a5aeb8;
+    --chart-badge-ink:#0b0d10;
+    --chart-paused-bg:rgba(10,12,15,.88);
+    --chart-paused-border:rgba(248,200,66,.8);
+    --chart-crosshair:rgba(255,255,255,.25);
+    --disp:'Chakra Petch','Segoe UI',system-ui,-apple-system,sans-serif;
+    --sans:'IBM Plex Sans','Segoe UI',system-ui,-apple-system,sans-serif;
+    --mono:'JetBrains Mono',ui-monospace,'Cascadia Mono',Consolas,monospace;
   }
-  body{background:var(--bg);color:var(--txt);font-family:var(--sans);height:100vh;display:flex;flex-direction:column;overflow:auto}
+  /* Light: brushed-aluminum instrument in a bright lab. Near-white (never
+     #fff) surfaces, ink text, black hairlines, recessed wells. Semantic hues
+     darkened for light-surface contrast (measured: txt 16:1, muted 6.7:1,
+     volt 4.5:1, curr 5.4:1, accent 5.9:1, red 6.2:1, ticks 7.2:1). */
+  :root[data-theme="light"]{
+    color-scheme:light;
+    --bg:#eef0f2;
+    --grid-line:rgba(0,0,0,.028);
+    --header-grad:linear-gradient(180deg,#f8f9fa,#eaecef);
+    --panel-grad:linear-gradient(180deg,#fbfcfd,#f3f4f6);
+    --hairline:rgba(0,0,0,.12);
+    --hairline2:rgba(0,0,0,.08);
+    --deep:#f7f8f9;
+    --accent:#1a5fb4;
+    --volt:#8f6d00;
+    --curr:#a84a05;
+    --pwr:#1b7a4e;
+    --red:#b3261e;
+    --grn:#1b7a4e;
+    --txt:#1a1e24;
+    --muted:#505a68;
+    --faint:#66707e;
+    --chip-bg:rgba(0,0,0,.035);
+    --logo-filter:none;
+    --dis-opacity:.72;
+    --btn-grad:linear-gradient(180deg,#fdfdfe,#eef0f3);
+    --btn-border:rgba(0,0,0,.22);
+    --btn-hover-grad:linear-gradient(180deg,#f4f7fb,#e8edf3);
+    --btn-dis-bg:#edeff1;
+    --btn-dis-border:rgba(0,0,0,.08);
+    --pri-border:rgba(20,70,135,.65);
+    --pri-grad:linear-gradient(180deg,#2f6cb8,#275c9e);
+    --pri-txt:#f2f7ff;
+    --pri-hover-border:#1a5fb4;
+    --pri-hover-grad:linear-gradient(180deg,#3573c2,#2b63a8);
+    --dng-border:rgba(179,38,30,.5);
+    --dng-act-grad:linear-gradient(180deg,#b04040,#953434);
+    --dng-act-txt:#fff;
+    --chipa-grad:linear-gradient(180deg,#e7b93e,#d3a52e);
+    --chipa-border:#b8901f;
+    --chipa-txt:#241a02;
+    --chipa-hover-border:#a07c14;
+    --chipa-hover-grad:linear-gradient(180deg,#ecbf45,#d9ab34);
+    --pwrb-border:rgba(0,0,0,.25);
+    --pwrb-grad:linear-gradient(180deg,#fdfdfe,#eef0f3);
+    --pwrb-ind:#9aa3ae;
+    --pwrb-off-ind:#b04a4a;
+    --pwrb-off-hover-border:rgba(0,0,0,.4);
+    --pwrb-off-hover-grad:linear-gradient(180deg,#f4f6f9,#e7eaee);
+    --pwrb-on-grad:linear-gradient(180deg,#2fae75,#23945f);
+    --pwrb-on-border:#1b7a4e;
+    --pwrb-on-txt:#042a18;
+    --pwrb-on-ind:#eafff4;
+    --pwrb-on-hover-border:#136640;
+    --pwrb-on-hover-grad:linear-gradient(180deg,#34b87c,#279e66);
+    --ctrl-sep:rgba(0,0,0,.12);
+    --well-border:rgba(0,0,0,.1);
+    --well-shadow:inset 0 1px 3px rgba(0,0,0,.06);
+    --tooltip-bg:rgba(252,253,254,.97);
+    --tooltip-shadow:0 6px 16px rgba(26,30,36,.18);
+    --log-tx:#1a5fb4;
+    --log-rx:#2a313a;
+    --log-err:#b3261e;
+    --pdo-txt:#17508f;
+    --pdo-bg:rgba(26,95,180,.07);
+    --pdo-border:rgba(26,95,180,.3);
+    --fw-drop-border:rgba(0,0,0,.25);
+    --fw-drag-bg:rgba(26,95,180,.06);
+    --fw-prog-border:rgba(0,0,0,.15);
+    --fw-bar:#2e6cbe;
+    --resizer:rgba(0,0,0,.32);
+    --chart-grid:rgba(0,0,0,.07);
+    --chart-frame:rgba(0,0,0,.14);
+    --chart-tick:#4a5462;
+    --chart-badge-ink:#fcfdfe;
+    --chart-paused-bg:rgba(252,253,254,.92);
+    --chart-paused-border:rgba(143,109,0,.8);
+    --chart-crosshair:rgba(0,0,0,.3);
+  }
+  html{font-size:16px}
+  body{
+    background:
+      linear-gradient(var(--grid-line) 1px,transparent 1px),
+      linear-gradient(90deg,var(--grid-line) 1px,transparent 1px),
+      var(--bg);
+    background-size:44px 44px,44px 44px,auto;
+    color:var(--txt);font-family:var(--sans);font-size:15px;
+    height:100vh;display:flex;flex-direction:column;overflow:auto;
+  }
 
-  /* ── Header ─────────────────────────────────────── */
-  .header{display:flex;align-items:center;justify-content:space-between;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--panel-border);flex-shrink:0}
-  .brand{display:flex;align-items:center;gap:10px}
-  .brand img{height:48px;filter:invert(1) brightness(.9)}
-  .brand .version{font-size:.75rem;color:var(--muted);font-family:var(--mono)}
-  .conn-bar{display:flex;align-items:center;gap:10px}
-  .status-dot{width:13px;height:13px;border-radius:50%;background:var(--red);transition:all .3s}
-  .status-dot.on{background:var(--grn);box-shadow:0 0 8px var(--grn)}
-  .conn-bar span{font-size:.8rem;color:var(--muted);font-family:var(--sans)}
+  /* Load-in reveal (one short orchestrated moment; static afterwards) */
+  @keyframes panelIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .header{animation:panelIn .2s ease-out both}
+  .main>.panel{animation:panelIn .22s ease-out both}
+  .main>.panel:nth-child(1){animation-delay:.03s}
+  .main>.panel:nth-child(2){animation-delay:.06s}
+  .main>.panel:nth-child(3){animation-delay:.09s}
+  .main>.panel:nth-child(4){animation-delay:.12s}
+  .main>.panel:nth-child(5){animation-delay:.15s}
+  .main>.panel:nth-child(6){animation-delay:.18s}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 
-  /* ── Buttons ────────────────────────────────────── */
-  button{background:var(--panel);color:var(--txt);border:1px solid var(--panel-border);padding:6px 14px;border-radius:4px;cursor:pointer;font-family:var(--sans);font-size:.85rem;transition:border-color .15s,background .15s,transform .05s}
-  button:hover{border-color:var(--accent)}
+  /* Header */
+  .header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;row-gap:6px;padding:5px 16px;background:var(--header-grad);border-bottom:1px solid var(--hairline);flex-shrink:0}
+  .brand{display:flex;align-items:center;gap:12px;min-width:0}
+  .brand img{height:44px;filter:var(--logo-filter)}
+  .brand .version{font-size:.78rem;color:var(--muted);font-family:var(--mono);letter-spacing:.06em;border:1px solid var(--hairline);background:var(--chip-bg);padding:2px 8px;border-radius:2px;white-space:nowrap}
+  .conn-bar{display:flex;align-items:center;gap:12px;min-width:0}
+  .conn-chip{display:flex;align-items:center;gap:9px;padding:7px 14px;border-radius:3px;border:1px solid var(--hairline);background:var(--chip-bg)}
+  .status-dot{width:10px;height:10px;border-radius:50%;background:var(--red);flex-shrink:0}
+  .status-dot.on{background:var(--grn)}
+  #statusText{font-family:var(--sans);font-size:.82rem;font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
+  .status-dot.on~#statusText{color:var(--grn)}
+
+  /* Buttons & inputs */
+  button{font-family:var(--sans);font-size:.8rem;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--txt);background:var(--btn-grad);border:1px solid var(--btn-border);padding:8px 16px;border-radius:3px;cursor:pointer;transition:border-color .15s ease-out,background .15s ease-out,color .15s ease-out,transform .05s ease-out}
+  button:hover:not(:disabled){border-color:var(--accent);background:var(--btn-hover-grad)}
   button:active:not(:disabled){transform:translateY(1px)}
-  button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-  button:disabled{opacity:.38;cursor:not-allowed}
-  button.primary{padding:8px 22px;font-weight:600;letter-spacing:.03em;border-color:var(--accent);border-width:2px}
-  button.primary.on{background:var(--grn);color:#111;border-color:var(--grn);box-shadow:0 0 10px #5dbf8a40}
-  button.primary.off{background:var(--red);color:#fff;border-color:var(--red)}
-  button.danger{border-color:var(--red)}
-  button.danger.active{background:var(--red);color:#fff;border-color:var(--red)}
-  select,input[type=text]{background:var(--deep);color:var(--txt);border:1px solid var(--panel-border);padding:6px 10px;border-radius:4px;font-family:var(--mono);font-size:.85rem}
-  select:focus,input[type=text]:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px #4a9eff22}
+  button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  button:disabled{opacity:var(--dis-opacity);color:var(--faint);font-weight:500;background:var(--btn-dis-bg);border-color:var(--btn-dis-border);cursor:not-allowed}
+  button.primary{border-color:var(--pri-border);background:var(--pri-grad);color:var(--pri-txt);padding:9px 22px}
+  button.primary:hover:not(:disabled){border-color:var(--pri-hover-border);background:var(--pri-hover-grad)}
+  button.danger{border-color:var(--dng-border)}
+  button.danger.active{background:var(--dng-act-grad);border-color:var(--red);color:var(--dng-act-txt)}
+  button.chip-btn{padding:5px 13px;font-size:.75rem;letter-spacing:.08em}
+  button.chip-btn.active{background:var(--chipa-grad);border-color:var(--chipa-border);color:var(--chipa-txt)}
+  button.chip-btn.active:hover:not(:disabled){border-color:var(--chipa-hover-border);background:var(--chipa-hover-grad)}
+  button.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;padding:0}
+  button.icon-btn svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+  #btnTheme .ic-moon{display:none}
+  :root[data-theme="light"] #btnTheme .ic-moon{display:inline}
+  :root[data-theme="light"] #btnTheme .ic-sun{display:none}
+  select,input[type=text]{background:var(--deep);color:var(--txt);border:1px solid var(--btn-border);padding:8px 12px;border-radius:3px;font-family:var(--mono);font-size:.9rem}
+  select:focus,input[type=text]:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
 
-  /* ── Main grid ──────────────────────────────────── */
-  .main{display:flex;flex-direction:column;gap:12px;padding:12px;flex:1;min-height:0}
-  .panel{background:var(--panel);border-radius:6px;padding:16px;border:1px solid var(--panel-border)}
-  .panel-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-  .panel-title{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;font-weight:600}
+  /* Output power control */
+  .pwr-btn{display:inline-flex;align-items:center;gap:12px;height:48px;padding:0 24px;border-radius:3px;font-size:.95rem;font-weight:700;letter-spacing:.14em;border:1px solid var(--pwrb-border);background:var(--pwrb-grad)}
+  .pwr-ind{width:11px;height:11px;border-radius:50%;flex-shrink:0;background:var(--pwrb-ind)}
+  .pwr-btn.off .pwr-ind{background:var(--pwrb-off-ind)}
+  .pwr-btn.off:hover:not(:disabled){border-color:var(--pwrb-off-hover-border);background:var(--pwrb-off-hover-grad)}
+  .pwr-btn.on{background:var(--pwrb-on-grad);border-color:var(--pwrb-on-border);color:var(--pwrb-on-txt)}
+  .pwr-btn.on .pwr-ind{background:var(--pwrb-on-ind)}
+  .pwr-btn.on:hover:not(:disabled){border-color:var(--pwrb-on-hover-border);background:var(--pwrb-on-hover-grad)}
+  .pwr-btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 
-  /* ── Readings panel ─────────────────────────────── */
-  .readings-panel{padding:20px 24px 16px}
-  .readings{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}
-  .reading{text-align:center}
-  .reading .label{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;font-family:var(--sans)}
-  .reading .value{font-size:2.8rem;font-weight:700;line-height:1.1;font-family:var(--mono)}
-  .reading .unit{font-size:1.3rem;color:var(--muted);margin-left:2px;vertical-align:.15em}
-  .reading.volt .value{color:var(--volt)}
-  .reading.curr .value{color:var(--curr)}
-  .reading.pwr .value{color:var(--pwr)}
-  .set-val{font-size:1.1rem;color:var(--muted);margin-top:6px;font-weight:500;font-family:var(--mono)}
-  .info-row{display:flex;gap:16px;margin-top:14px;align-items:center;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--panel-border)}
-  .info-row .temp{font-size:.85rem;color:var(--txt);font-family:var(--mono)}
-  .info-row .pdo-info{font-size:.82rem;color:var(--accent);background:var(--deep);padding:4px 10px;border-radius:4px;font-family:var(--mono)}
+  /* Main grid + panels (matte machined modules: hairline edge, faint material finish) */
+  .main{display:flex;flex-direction:column;gap:10px;padding:12px;flex:1;min-height:0;width:100%}
+  .panel{background:var(--panel-grad);border-radius:3px;padding:14px 16px;border:1px solid var(--hairline)}
+  .panel-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;padding-bottom:9px;border-bottom:1px solid var(--hairline2)}
+  .panel-title{font-family:var(--disp);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.18em;font-weight:600;display:flex;align-items:center}
+  .panel-title::before{content:'';display:inline-block;width:4px;height:13px;background:var(--accent);margin-right:10px}
 
-  /* ── Controls panel ─────────────────────────────── */
-  .controls-panel{padding:12px 16px}
-  .controls{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-  .ctrl-group{display:flex;align-items:center;gap:6px}
-  .ctrl-sep{width:1px;height:24px;background:var(--panel-border);margin:0 8px}
-  .ctrl-label{font-size:.75rem;color:var(--muted);font-family:var(--sans)}
-  .volt-input{width:80px;text-align:right;font-family:var(--mono)}
+  /* Collapsible panel headers (generic, keyboard-accessible) */
+  .collapse-head{cursor:pointer;user-select:none}
+  .collapse-head:hover .panel-title{color:var(--txt)}
+  .collapse-head:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .panel.collapsed>.panel-header{margin-bottom:0;padding-bottom:0;border-bottom:none}
+  .panel.collapsed{height:auto!important;min-height:0;resize:none}
 
-  /* ── Chart panel ────────────────────────────────── */
-  .chart-panel{position:relative;padding:8px;height:clamp(200px,28vh,380px);flex-shrink:0}
-  .chart-panel canvas{width:100%;height:100%;display:block}
-  .chart-tooltip{position:absolute;background:#222428ee;color:var(--txt);font-family:var(--mono);font-size:.78rem;padding:6px 10px;border-radius:4px;pointer-events:none;display:none;border:1px solid var(--panel-border);line-height:1.5;white-space:nowrap}
+  /* Resizable areas: make Chrome's corner grip visible in both themes */
+  /* Full-width drag bars replace the native corner grip (undiscoverable under a scrollbar) */
+  .rs-handle{height:11px;margin-top:5px;flex-shrink:0;cursor:ns-resize;touch-action:none;user-select:none;border-radius:2px;
+    background:linear-gradient(var(--resizer) 1px,transparent 1px,transparent 4px,var(--resizer) 4px,var(--resizer) 5px,transparent 5px) center/44px 6px no-repeat;
+    transition:background-color .15s ease-out;
+    border:1px solid transparent}
+  .rs-handle:hover,.rs-handle.dragging{background-color:var(--chip-bg);border-color:var(--hairline)}
+  /* Readings panel — voltage is the hero */
+  .readings-panel{padding:18px 22px 14px}
+  /* Subgrid keeps label / value / SET rows of all three readouts on shared lines at any
+     window width (Chrome/Edge-only tool, subgrid is safe); values bottom-align ≈ baseline. */
+  .readings{display:grid;grid-template-columns:1.6fr 1fr 1fr;column-gap:24px;align-items:start}
+  .reading{display:grid;grid-template-rows:subgrid;grid-row:span 3;align-content:start}
+  .reading .value{align-self:end}
+  .reading .label{font-family:var(--sans);font-size:.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:.22em;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:9px}
+  .reading .label::before{content:'';width:18px;height:3px;background:var(--faint);flex-shrink:0}
+  .reading.volt .label::before{background:var(--volt)}
+  .reading.curr .label::before{background:var(--curr)}
+  .reading.pwr .label::before{background:var(--pwr)}
+  .reading .label::after{content:'';flex:1;height:1px;background:var(--hairline)}
+  .reading .value{font-weight:600;line-height:1.05;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .reading.volt .value{font-size:4.5rem;color:var(--volt)}
+  .reading.curr .value{font-size:2.6rem;color:var(--curr)}
+  .reading.pwr .value{font-size:2.6rem;color:var(--pwr)}
+  .reading .unit{font-size:.38em;color:var(--muted);margin-left:.18em;font-weight:500}
+  .set-val{font-size:.95rem;color:var(--muted);margin-top:8px;font-weight:500;font-family:var(--mono);letter-spacing:.04em}
+  .info-row{display:flex;gap:18px;row-gap:10px;margin-top:16px;align-items:center;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--hairline2)}
+  .info-row .temp{font-size:.9rem;color:var(--txt);font-family:var(--mono)}
+  .info-row .pdo-info{font-size:.88rem;color:var(--pdo-txt);background:var(--pdo-bg);border:1px solid var(--pdo-border);padding:5px 12px;border-radius:3px;font-family:var(--mono)}
 
-  /* ── Terminal panel ─────────────────────────────── */
-  .terminal-panel{display:flex;flex-direction:column;min-height:180px;flex:1}
-  .term-log{flex:1;overflow-y:auto;background:var(--deep);border-radius:4px;padding:8px 10px;font-size:.82rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all;min-height:0}
-  .term-log .tx{color:var(--accent)}
-  .term-log .rx{color:#ccc}
-  .term-log .err{color:var(--red)}
-  .term-input{display:flex;gap:6px;margin-top:8px;align-items:center}
-  .term-prompt{color:var(--accent);font-family:var(--mono);font-size:.85rem;padding:0 2px;user-select:none}
-  .term-input input{flex:1}
+  /* Controls panel */
+  .controls-panel{padding:14px 18px}
+  .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .ctrl-group{display:flex;align-items:center;gap:8px}
+  .ctrl-sep{width:1px;height:30px;background:var(--ctrl-sep);margin:0 10px}
+  .ctrl-label{font-family:var(--sans);font-size:.8rem;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.14em}
+  .volt-input{width:92px;text-align:right}
 
-  /* ── Firmware update panel ──────────────────────── */
+  /* Chart panel */
+  .chart-panel{display:flex;flex-direction:column;height:clamp(240px,32vh,430px);min-height:200px;overflow:hidden;flex-shrink:0}
+  .chart-panel .panel-header{margin-bottom:8px}
+  .chart-head-btns{display:flex;align-items:center}
+  #btnCsv{margin-right:18px}
+  .chart-area{flex:1;position:relative;min-height:0}
+  .chart-area canvas{position:absolute;inset:0;display:block}
+  .chart-tooltip{position:absolute;background:var(--tooltip-bg);color:var(--txt);font-family:var(--mono);font-size:.82rem;padding:7px 11px;border-radius:3px;pointer-events:none;display:none;line-height:1.55;white-space:nowrap;box-shadow:var(--tooltip-shadow);z-index:5}
+
+  /* Terminal panel */
+  .terminal-panel{flex-shrink:0}
+  .term-log{height:300px;min-height:120px;max-height:80vh;overflow-y:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.6;white-space:pre-wrap;word-break:break-all}
+  .term-log .tx{color:var(--log-tx)}
+  .term-log .rx{color:var(--log-rx)}
+  .term-log .err{color:var(--log-err)}
+  .term-input{display:flex;gap:8px;margin-top:10px;align-items:center}
+  .term-prompt{color:var(--accent);font-family:var(--mono);font-size:.95rem;padding:0 2px;user-select:none}
+  .term-input input{flex:1;min-width:0}
+
+  /* Firmware update panel */
   .fw-panel{flex-shrink:0}
-  .fw-panel .panel-header{margin-bottom:0;cursor:pointer;user-select:none}
-  .fw-panel .panel-header:hover .panel-title{color:var(--accent)}
-  .fw-chevron{display:inline-block;margin-left:4px;transition:transform .15s}
+  .fw-panel .panel-header{margin-bottom:0;padding-bottom:0;border-bottom:none;cursor:pointer;user-select:none}
+  .fw-panel .panel-header:hover .panel-title{color:var(--txt)}
+  .fw-chevron{display:inline-block;margin-left:6px;transition:transform .15s ease-out;color:var(--faint)}
   .fw-chevron.open{transform:rotate(90deg)}
-  .fw-status{font-size:.75rem;color:var(--muted);font-family:var(--mono)}
-  .fw-body{display:flex;flex-direction:column;gap:10px;margin-top:12px}
-  .fw-drop{border:1px dashed var(--panel-border);border-radius:4px;padding:14px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.8rem;cursor:pointer;transition:border-color .15s,background .15s}
-  .fw-drop:hover,.fw-drop.drag{border-color:var(--accent);background:#4a9eff11}
+  .fw-status{font-size:.8rem;color:var(--muted);font-family:var(--mono)}
+  .fw-body{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+  .fw-drop{border:1px dashed var(--fw-drop-border);border-radius:3px;padding:16px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.85rem;cursor:pointer;transition:border-color .15s ease-out,background .15s ease-out}
+  .fw-drop:hover,.fw-drop.drag{border-color:var(--accent);background:var(--fw-drag-bg)}
   .fw-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  .fw-progress{flex:1;min-width:120px;height:8px;background:var(--deep);border:1px solid var(--panel-border);border-radius:4px;overflow:hidden}
-  .fw-bar{height:100%;width:0;background:var(--accent);transition:width .2s}
-  .fw-pct{font-size:.75rem;color:var(--muted);font-family:var(--mono);min-width:36px;text-align:right}
-  .fw-phase{font-size:.8rem;color:var(--txt);font-family:var(--mono);line-height:1.4}
-  .fw-log{display:none;max-height:90px;overflow-y:auto;background:var(--deep);border-radius:4px;padding:6px 8px;font-size:.72rem;font-family:var(--mono);color:var(--muted);line-height:1.5}
-  .fw-log .err{color:var(--red)}
+  .fw-progress{flex:1;min-width:120px;height:9px;background:var(--deep);border:1px solid var(--fw-prog-border);border-radius:2px;overflow:hidden}
+  .fw-bar{height:100%;width:0;background:var(--fw-bar);transition:width .2s ease-out}
+  .fw-pct{font-size:.8rem;color:var(--muted);font-family:var(--mono);min-width:40px;text-align:right}
+  .fw-phase{font-size:.85rem;color:var(--txt);font-family:var(--mono);line-height:1.5}
+  .fw-log{display:none;max-height:90px;overflow-y:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:7px 9px;font-size:.78rem;font-family:var(--mono);color:var(--muted);line-height:1.5}
+  .fw-log .err{color:var(--log-err)}
 
-  /* ── No serial overlay ──────────────────────────── */
-  .no-serial{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;z-index:999}
-  .no-serial h2{color:var(--accent);font-family:var(--sans)}
-  .no-serial p{color:var(--muted);max-width:400px;text-align:center;font-family:var(--sans)}
+  /* PD trace panel */
+  .pd-panel{flex-shrink:0}
+  .pd-panel .panel-header{margin-bottom:0;padding-bottom:0;border-bottom:none;cursor:pointer;user-select:none}
+  .pd-panel .panel-header:hover .panel-title{color:var(--txt)}
+  .pd-count{font-size:.78rem;color:var(--faint);font-family:var(--mono);text-transform:none;letter-spacing:0;margin-left:10px;font-weight:400}
+  .pd-head-btns{display:flex;gap:8px;align-items:center}
+  .pd-log{height:230px;min-height:80px;max-height:75vh;overflow-y:auto;overflow-x:auto;background:var(--deep);border:1px solid var(--well-border);box-shadow:var(--well-shadow);border-radius:3px;padding:10px 12px;font-size:.85rem;font-family:var(--mono);line-height:1.65;white-space:pre;margin-top:14px}
+  .pd-log .dir-rx{color:var(--log-rx)}
+  .pd-log .dir-tx{color:var(--log-tx)}
+  .pd-log .hard{color:var(--log-err);font-weight:700}
+  .pd-log .meta{color:var(--faint)}
+  .pd-log .ovf{color:var(--faint);font-style:italic}
 
-  /* ── Responsive ─────────────────────────────────── */
-  @media(max-width:800px){
-    .readings{grid-template-columns:1fr 1fr 1fr}
-    .reading .value{font-size:2rem}
-    .reading .unit{font-size:1rem}
-    .chart-panel{height:clamp(160px,25vh,280px)}
+  /* No serial overlay */
+  .no-serial{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px;z-index:999}
+  .no-serial h2{color:var(--accent);font-family:var(--sans);font-weight:600;letter-spacing:.06em}
+  .no-serial p{color:var(--muted);max-width:420px;text-align:center;line-height:1.5}
+
+  /* Responsive */
+  @media(max-width:900px){
+    .readings{grid-template-columns:1fr 1fr 1fr;gap:16px}
+    .reading.volt .value{font-size:3rem}
+    .reading.curr .value,.reading.pwr .value{font-size:2rem}
+    .chart-panel{height:clamp(200px,28vh,320px)}
   }
-  @media(max-width:500px){
-    .readings{grid-template-columns:1fr}
-    .reading .value{font-size:1.8rem}
+  @media(max-width:700px){
+    .ctrl-sep{display:none}
+    .controls{row-gap:10px}
+    .brand img{height:36px}
+    #btnCsv{margin-right:8px}
+  }
+  @media(max-width:560px){
+    .readings{grid-template-columns:1fr;row-gap:14px}
+    .reading.volt .value{font-size:2.8rem}
+    .main{padding:8px;gap:8px}
+    .panel{padding:12px}
+    .readings-panel{padding:14px}
+    .header{padding:5px 10px}
+    .conn-chip{padding:7px 10px}
+    .pwr-btn{padding:0 16px;gap:10px}
+    button{padding:8px 12px}
+    button.primary{padding:9px 14px}
   }
 </style>
 </head>
@@ -133,46 +380,63 @@
 <div class="header">
   <div class="brand">
     <img src="../Documentation/logo.png" alt="AxxPD">
-    <span class="version">v1.0</span>
+    <span class="version" title="Dashboard (GUI) version — firmware version shows in the console via *IDN?">GUI v1.3</span>
   </div>
   <div class="conn-bar">
-    <div class="status-dot" id="statusDot"></div>
-    <span id="statusText">Disconnected</span>
+    <button class="icon-btn" id="btnTheme" onclick="themeToggle()" aria-label="Toggle light/dark theme" title="Toggle light/dark theme">
+      <svg class="ic-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></svg>
+      <svg class="ic-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/></svg>
+    </button>
+    <div class="conn-chip">
+      <div class="status-dot" id="statusDot"></div>
+      <span id="statusText">OFFLINE</span>
+    </div>
     <button id="btnConnect" onclick="toggleConnect()">Connect</button>
   </div>
 </div>
 
 <div class="main">
   <!-- Readings -->
-  <div class="panel readings-panel">
-    <div class="readings">
-      <div class="reading volt">
-        <div class="label">Voltage</div>
-        <div class="value" id="vVal">--.---<span class="unit">V</span></div>
-        <div class="set-val" id="vSet">SET --.- V</div>
-      </div>
-      <div class="reading curr">
-        <div class="label">Current</div>
-        <div class="value" id="iVal">--.---<span class="unit">A</span></div>
-        <div class="set-val" id="iSet">SET --.- A</div>
-      </div>
-      <div class="reading pwr">
-        <div class="label">Power</div>
-        <div class="value" id="pVal">--.--<span class="unit">W</span></div>
-      </div>
+  <div class="panel readings-panel" id="readingsPanel">
+    <div class="panel-header collapse-head" id="readingsHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('readings')" onkeydown="collapseHeadKey(event,'readings')">
+      <span class="panel-title">Readings <span class="fw-chevron open" id="readingsChevron">&#9656;</span></span>
     </div>
-    <div class="info-row">
-      <span class="temp" id="tempDie">INA228: --.-&deg;C</span>
-      <span class="temp" id="tempNtc">Board: --.-&deg;C</span>
-      <span class="pdo-info" id="pdoInfo">No contract</span>
+    <div id="readingsBody">
+      <div class="readings">
+        <div class="reading volt">
+          <div class="label">Voltage</div>
+          <div class="value" id="vVal">--.---<span class="unit">V</span></div>
+          <div class="set-val" id="vSet">SET --.- V</div>
+        </div>
+        <div class="reading curr">
+          <div class="label">Current</div>
+          <div class="value" id="iVal">--.---<span class="unit">A</span></div>
+          <div class="set-val" id="iSet">SET --.- A</div>
+        </div>
+        <div class="reading pwr">
+          <div class="label">Power</div>
+          <div class="value" id="pVal">--.--<span class="unit">W</span></div>
+        </div>
+      </div>
+      <div class="info-row">
+        <span class="temp" id="tempDie">INA228: --.-&deg;C</span>
+        <span class="temp" id="tempNtc">Board: --.-&deg;C</span>
+        <span class="pdo-info" id="pdoInfo">No contract</span>
+      </div>
     </div>
   </div>
 
   <!-- Controls -->
-  <div class="panel controls-panel">
-    <div class="controls">
+  <div class="panel controls-panel" id="controlsPanel">
+    <div class="panel-header collapse-head" id="controlsHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('controls')" onkeydown="collapseHeadKey(event,'controls')">
+      <span class="panel-title">Controls <span class="fw-chevron open" id="controlsChevron">&#9656;</span></span>
+    </div>
+    <div class="controls" id="controlsBody">
       <div class="ctrl-group">
-        <button class="primary" id="btnOutput" onclick="toggleOutput()">Output OFF</button>
+        <button class="pwr-btn off" id="btnOutput" onclick="toggleOutput()" disabled>
+          <span class="pwr-ind"></span>
+          <span id="btnOutputText">OUTPUT OFF</span>
+        </button>
         <button id="btnLock" onclick="toggleLock()">Unlocked</button>
       </div>
       <div class="ctrl-sep"></div>
@@ -192,28 +456,54 @@
   </div>
 
   <!-- Chart -->
-  <div class="panel chart-panel">
-    <canvas id="chart"></canvas>
-    <div class="chart-tooltip" id="chartTooltip"></div>
+  <div class="panel chart-panel" id="chartPanel">
+    <div class="panel-header collapse-head" id="chartHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('chart')" onkeydown="collapseHeadKey(event,'chart')">
+      <span class="panel-title">V / I Monitor <span class="fw-chevron open" id="chartChevron">&#9656;</span></span>
+      <span class="chart-head-btns">
+        <button class="chip-btn" id="btnCsv" onclick="event.stopPropagation();exportCsv()">Export CSV</button>
+        <button class="chip-btn" id="btnPause" onclick="event.stopPropagation();togglePause()">Pause</button>
+      </span>
+    </div>
+    <div class="chart-area" id="chartBody">
+      <canvas id="chart"></canvas>
+      <div class="chart-tooltip" id="chartTooltip"></div>
+    </div>
+    <div class="rs-handle" data-rs="chartPanel" title="Drag to resize"></div>
+  </div>
+
+  <!-- PD trace -->
+  <div class="panel pd-panel" id="pdPanel">
+    <div class="panel-header collapse-head" id="pdHead" tabindex="0" role="button" aria-expanded="false" onclick="pdToggle()" onkeydown="collapseHeadKey(event,'pd')">
+      <span class="panel-title">PD Trace <span class="fw-chevron" id="pdChevron">&#9656;</span><span class="pd-count" id="pdCount"></span></span>
+      <span class="pd-head-btns">
+        <button class="chip-btn" id="pdEnBtn" onclick="event.stopPropagation();pdTraceToggle()">Enable</button>
+        <button class="chip-btn" onclick="event.stopPropagation();pdClear()">Clear</button>
+      </span>
+    </div>
+    <div class="pd-log" id="pdLog" style="display:none"></div>
+    <div class="rs-handle" data-rs="pdLog" title="Drag to resize" style="display:none"></div>
   </div>
 
   <!-- Terminal -->
-  <div class="panel terminal-panel">
-    <div class="panel-header">
-      <span class="panel-title">SCPI Console</span>
-      <button onclick="clearTerminal()" style="padding:3px 10px;font-size:.75rem">Clear</button>
+  <div class="panel terminal-panel" id="termPanel">
+    <div class="panel-header collapse-head" id="termHead" tabindex="0" role="button" aria-expanded="true" onclick="collapseToggle('term')" onkeydown="collapseHeadKey(event,'term')">
+      <span class="panel-title">SCPI Console <span class="fw-chevron open" id="termChevron">&#9656;</span></span>
+      <button class="chip-btn" onclick="event.stopPropagation();clearTerminal()">Clear</button>
     </div>
-    <div class="term-log" id="termLog"></div>
-    <div class="term-input">
-      <span class="term-prompt">&gt;</span>
-      <input type="text" id="cmdInput" placeholder="Type command... (Enter to send)" onkeydown="handleCmdKey(event)">
-      <button onclick="sendCmd()">Send</button>
+    <div id="termBody">
+      <div class="term-log" id="termLog"></div>
+      <div class="rs-handle" data-rs="termLog" title="Drag to resize"></div>
+      <div class="term-input">
+        <span class="term-prompt">&gt;</span>
+        <input type="text" id="cmdInput" placeholder="Type command... (Enter to send)" onkeydown="handleCmdKey(event)">
+        <button onclick="sendCmd()">Send</button>
+      </div>
     </div>
   </div>
 
   <!-- Firmware update -->
-  <div class="panel fw-panel">
-    <div class="panel-header" onclick="fwToggle()">
+  <div class="panel fw-panel" id="fwPanel">
+    <div class="panel-header collapse-head" id="fwHead" tabindex="0" role="button" aria-expanded="false" onclick="fwToggle()" onkeydown="collapseHeadKey(event,'fw')">
       <span class="panel-title">Firmware Update <span class="fw-chevron" id="fwChevron">&#9656;</span></span>
       <span class="fw-status" id="fwStatus"></span>
     </div>
@@ -253,8 +543,20 @@ let cmdHistIdx = -1;
 const HISTORY_LEN = 120;
 const voltHist = [], currHist = [], timeHist = [];
 let chartDirty = false;
+const chartMarkers = [];      // {t: host ms, label, key} — key is a semantic
+                              // palette name ('accent'|'red'|'volt') resolved
+                              // via PAL at draw time, so markers recolor on
+                              // theme switch
+const MARKER_CAP = 60;
+let pdCount = 0, pdTraceOn = false, pdAutoScroll = true;
 let pendingCt = false, pendingList = false;
 let pipePromise = null;
+
+/* Chart pause (frozen display snapshot) + session CSV log */
+let chartPaused = false;
+let pausedVolt = [], pausedCurr = [], pausedTime = [], pausedMarkers = [];
+const sessionLog = [];           // [host ISO ts, V, I, P] per '#S' sample
+const SESSION_LOG_CAP = 40000;   // oldest-dropped
 
 /* ── DOM refs ──────────────────────────────────────────────── */
 const $dot = document.getElementById('statusDot');
@@ -276,6 +578,54 @@ const $cmd = document.getElementById('cmdInput');
 const $tooltip = document.getElementById('chartTooltip');
 const canvas = document.getElementById('chart');
 const ctx = canvas.getContext('2d');
+const $pauseBtn = document.getElementById('btnPause');
+const $outText = document.getElementById('btnOutputText');
+
+/* ── Theme (dark/light) ────────────────────────────────────── */
+// The CSS custom-property blocks on :root[data-theme=...] are the single
+// source of truth; the canvas palette below is re-read from them on every
+// theme change. The <head> boot script sets data-theme before first paint;
+// themeInit() re-derives it as a fallback (storage -> prefers-color-scheme).
+const PAL = {};
+const PAL_TOKENS = {
+  deep: '--deep', volt: '--volt', curr: '--curr', accent: '--accent', red: '--red',
+  grid: '--chart-grid', frame: '--chart-frame', tick: '--chart-tick',
+  badgeInk: '--chart-badge-ink', pausedBg: '--chart-paused-bg',
+  pausedBorder: '--chart-paused-border', crosshair: '--chart-crosshair',
+};
+const PAL_FALLBACK = { // dark values — used only if a token read comes back empty
+  deep: '#0a0c0f', volt: '#f8c842', curr: '#f28a3d', accent: '#58a6ff', red: '#e25555',
+  grid: 'rgba(255,255,255,.06)', frame: 'rgba(255,255,255,.10)', tick: '#a5aeb8',
+  badgeInk: '#0b0d10', pausedBg: 'rgba(10,12,15,.88)',
+  pausedBorder: 'rgba(248,200,66,.8)', crosshair: 'rgba(255,255,255,.25)',
+};
+function refreshPalette() {
+  const cs = getComputedStyle(document.documentElement);
+  for (const k in PAL_TOKENS) {
+    const v = (cs.getPropertyValue(PAL_TOKENS[k]) || '').trim();
+    PAL[k] = v || PAL_FALLBACK[k];
+  }
+}
+function themeApply(t) {
+  document.documentElement.setAttribute('data-theme', t);
+  try { localStorage.setItem('axxpd.theme', t); } catch {}
+  refreshPalette();
+  chartDirty = true; // existing markers/traces recolor on the next frame
+}
+function themeToggle() {
+  themeApply(document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+}
+function themeInit() {
+  let t = document.documentElement.getAttribute('data-theme');
+  if (t !== 'dark' && t !== 'light') {
+    try { t = localStorage.getItem('axxpd.theme'); } catch {}
+    if (t !== 'dark' && t !== 'light')
+      t = 'dark'; // always start dark unless the user explicitly chose light
+    document.documentElement.setAttribute('data-theme', t);
+  }
+  refreshPalette();
+}
+themeInit();
 
 /* ── Terminal auto-scroll state ────────────────────────────── */
 let termAutoScroll = true;
@@ -305,8 +655,9 @@ async function toggleConnect() {
 function setConnected(v) {
   connected = v;
   $dot.classList.toggle('on', v);
-  $stxt.textContent = v ? 'Connected' : 'Disconnected';
+  $stxt.textContent = v ? 'LIVE' : 'OFFLINE';
   $btn.textContent = v ? 'Disconnect' : 'Connect';
+  if (!v && pdTraceOn) { pdTraceOn = false; pdUpdateBtn(); } // firmware default is off after reset
   fwUpdateButtons(); // Flash button depends on `connected`
 }
 
@@ -373,6 +724,11 @@ function processIncoming(chunk) {
       parseStream(line);
       continue;
     }
+    if (line.startsWith('#PD ')) {
+      parsePdTrace(line); // never logged to the terminal — would flood it
+      continue;
+    }
+    if (line.startsWith('#EVT ')) evtMarker(line); // marker only; still logged below
     logRx(line);
     parseLine(line);
   }
@@ -421,6 +777,8 @@ function parseStream(line) {
   $tntc.innerHTML = 'Board: ' + tntc.toFixed(1) + '&deg;C';
   outputOn = !!out;
   updateOutputBtn();
+  sessionLog.push([new Date().toISOString(), v, i, p]);
+  if (sessionLog.length > SESSION_LOG_CAP) sessionLog.shift();
   pushData(v, i);
 }
 
@@ -470,7 +828,8 @@ function pushData(v, i) {
   const now = Date.now();
   voltHist.push(v); currHist.push(i); timeHist.push(now);
   while (voltHist.length > HISTORY_LEN) { voltHist.shift(); currHist.shift(); timeHist.shift(); }
-  chartDirty = true;
+  while (chartMarkers.length && chartMarkers[0].t < timeHist[0]) chartMarkers.shift();
+  if (!chartPaused) chartDirty = true; // paused: keep accumulating, don't redraw
 }
 
 function chartLoop() {
@@ -482,125 +841,210 @@ function chartLoop() {
 }
 requestAnimationFrame(chartLoop);
 
+/* Shared chart geometry + cached font stack (draw, hover, crosshair).
+   Below 640px the axis gutters shrink so the plot keeps usable width. */
+const CHART_PAD = { l: 64, r: 64, t: 30, b: 34 };
+const CHART_PAD_SM = { l: 46, r: 48, t: 26, b: 30 };
+function chartPadFor(w) { return w < 640 ? CHART_PAD_SM : CHART_PAD; }
+const MONO_STACK = getComputedStyle(document.body).getPropertyValue('--mono');
+
+function chartRR(x, y, w, h, r) { // rounded-rect path (Chrome 89 lacks ctx.roundRect)
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
 function drawChart() {
   const dpr = window.devicePixelRatio || 1;
   const parent = canvas.parentElement;
-  const w = parent.clientWidth - 16;
-  const h = parent.clientHeight - 16;
+  const w = parent.clientWidth;
+  const h = parent.clientHeight;
   if (w < 50 || h < 50) return;
   canvas.width = w * dpr; canvas.height = h * dpr;
   canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  const bgColor = getComputedStyle(document.documentElement).getPropertyValue('--deep').trim();
-  ctx.fillStyle = bgColor; ctx.fillRect(0, 0, w, h);
+  // Paused => draw the frozen snapshot; live data keeps accumulating behind it
+  const dVolt = chartPaused ? pausedVolt : voltHist;
+  const dCurr = chartPaused ? pausedCurr : currHist;
+  const dTime = chartPaused ? pausedTime : timeHist;
+  const dMarkers = chartPaused ? pausedMarkers : chartMarkers;
 
-  const pad = { l: 56, r: 56, t: 20, b: 28 };
+  ctx.fillStyle = PAL.deep; ctx.fillRect(0, 0, w, h);
+
+  const pad = chartPadFor(w);
   const cw = w - pad.l - pad.r, ch = h - pad.t - pad.b;
   if (cw < 20 || ch < 20) return;
 
   // Auto-scale
   let vMin = 0, vMax = 5, iMin = 0, iMax = 1;
-  if (voltHist.length > 0) {
-    vMax = Math.max(5, ...voltHist) * 1.15;
-    iMax = Math.max(0.5, ...currHist) * 1.15;
+  if (dVolt.length > 0) {
+    vMax = Math.max(5, ...dVolt) * 1.15;
+    iMax = Math.max(0.5, ...dCurr) * 1.15;
   }
 
-  const gridColor = '#2a2d33';
   const gridLines = 6;
 
-  // Horizontal grid
-  ctx.strokeStyle = gridColor; ctx.lineWidth = 0.5;
+  // Grid — low-alpha hairlines
+  ctx.strokeStyle = PAL.grid; ctx.lineWidth = 1;
   for (let j = 0; j <= gridLines; j++) {
     const y = pad.t + ch - (j / gridLines) * ch;
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
   }
-
-  // Vertical grid (every ~10s)
   const vGridCount = 6;
   for (let j = 0; j <= vGridCount; j++) {
     const x = pad.l + (j / vGridCount) * cw;
     ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
   }
+  // Plot frame
+  ctx.strokeStyle = PAL.frame;
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, cw - 1, ch - 1);
 
   // Y labels - voltage (left)
-  ctx.font = '10px ' + getComputedStyle(document.body).getPropertyValue('--mono');
-  ctx.fillStyle = '#f5c542'; ctx.textAlign = 'right';
+  ctx.font = (w < 640 ? '12px ' : '13px ') + MONO_STACK;
+  ctx.fillStyle = PAL.volt; ctx.textAlign = 'right';
   for (let j = 0; j <= gridLines; j++) {
     const y = pad.t + ch - (j / gridLines) * ch;
-    ctx.fillText((vMin + (vMax - vMin) * j / gridLines).toFixed(1) + 'V', pad.l - 6, y + 3);
+    ctx.fillText((vMin + (vMax - vMin) * j / gridLines).toFixed(1) + 'V', pad.l - 8, y + 4);
   }
   // Y labels - current (right)
-  ctx.fillStyle = '#e07b39'; ctx.textAlign = 'left';
+  ctx.fillStyle = PAL.curr; ctx.textAlign = 'left';
   for (let j = 0; j <= gridLines; j++) {
     const y = pad.t + ch - (j / gridLines) * ch;
-    ctx.fillText((iMin + (iMax - iMin) * j / gridLines).toFixed(2) + 'A', pad.l + cw + 6, y + 3);
+    ctx.fillText((iMin + (iMax - iMin) * j / gridLines).toFixed(2) + 'A', pad.l + cw + 8, y + 4);
   }
 
   // Time labels (dynamic)
-  ctx.fillStyle = '#6a6a80'; ctx.textAlign = 'center';
+  ctx.fillStyle = PAL.tick; ctx.textAlign = 'center';
   const windowSec = HISTORY_LEN * 0.5; // 500ms per sample
   for (let j = 0; j <= vGridCount; j++) {
     const x = pad.l + (j / vGridCount) * cw;
     const sec = Math.round(windowSec - (j / vGridCount) * windowSec);
-    ctx.fillText(sec === 0 ? 'now' : '-' + sec + 's', x, h - 6);
+    ctx.fillText(sec === 0 ? (chartPaused ? 'hold' : 'now') : '-' + sec + 's', x, h - 10);
   }
 
   // Legend
+  ctx.font = '12px ' + MONO_STACK;
   ctx.textAlign = 'left';
-  const legendX = pad.l + 8, legendY = pad.t + 14;
-  ctx.fillStyle = '#f5c542';
-  ctx.fillRect(legendX, legendY - 4, 14, 2);
-  ctx.fillText('Voltage', legendX + 18, legendY);
-  ctx.fillStyle = '#e07b39';
-  ctx.fillRect(legendX + 80, legendY - 4, 14, 2);
-  ctx.fillText('Current', legendX + 98, legendY);
+  const legendX = pad.l + 10, legendY = pad.t + 16;
+  ctx.fillStyle = PAL.volt;
+  ctx.fillRect(legendX, legendY - 4, 16, 3);
+  ctx.fillText('VOLTAGE', legendX + 22, legendY + 1);
+  ctx.fillStyle = PAL.curr;
+  ctx.fillRect(legendX + 104, legendY - 4, 16, 3);
+  ctx.fillText('CURRENT', legendX + 126, legendY + 1);
 
-  if (voltHist.length < 2) return;
-  const n = voltHist.length;
+  const n = dVolt.length;
+  if (n >= 2) {
+    const drawFill = (data, min, max, color) => {
+      const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ch);
+      grad.addColorStop(0, color + '25');
+      grad.addColorStop(1, color + '03');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(pad.l + (0 / (HISTORY_LEN - 1)) * cw, pad.t + ch);
+      for (let k = 0; k < n; k++) {
+        const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+        const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(pad.l + ((n - 1) / (HISTORY_LEN - 1)) * cw, pad.t + ch);
+      ctx.closePath();
+      ctx.fill();
+    };
 
-  function drawFill(data, min, max, color) {
-    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ch);
-    grad.addColorStop(0, color + '25');
-    grad.addColorStop(1, color + '03');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(pad.l + (0 / (HISTORY_LEN - 1)) * cw, pad.t + ch);
-    for (let k = 0; k < n; k++) {
-      const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
-      const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
-      ctx.lineTo(x, y);
+    const drawLine = (data, min, max, color) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let k = 0; k < n; k++) {
+        const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+        const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
+        k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+
+    drawFill(dCurr, iMin, iMax, PAL.curr);
+    drawLine(dVolt, vMin, vMax, PAL.volt);
+    drawLine(dCurr, iMin, iMax, PAL.curr);
+
+    // Event markers (PD trace / contract events), host-time mapped onto the
+    // time axis. mk.key is a semantic palette name resolved here, so markers
+    // recolor when the theme changes.
+    if (dMarkers.length) {
+      ctx.font = '11px ' + MONO_STACK;
+      ctx.textAlign = 'center';
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      const t0 = dTime[0], tN = dTime[n - 1];
+      let row = 0;
+      for (const mk of dMarkers) {
+        if (mk.t < t0 || mk.t > tN) continue; // outside the visible window
+        let j = 0;
+        while (j < n - 2 && dTime[j + 1] < mk.t) j++;
+        const span = dTime[j + 1] - dTime[j];
+        const k = j + (span > 0 ? (mk.t - dTime[j]) / span : 0);
+        const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
+        const mcol = PAL[mk.key] || PAL.accent;
+        ctx.strokeStyle = mcol + '59'; // ~35% alpha (palette colors are 6-digit hex)
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
+        ctx.fillStyle = mcol;
+        ctx.fillText(mk.label, x, pad.t + 12 + (row % 2) * 12); // alternate 2 label rows
+        row++;
+      }
+      ctx.setLineDash([]);
     }
-    ctx.lineTo(pad.l + ((n - 1) / (HISTORY_LEN - 1)) * cw, pad.t + ch);
-    ctx.closePath();
-    ctx.fill();
+
+    // Last-value badges pinned at the right end of each trace
+    const xEnd = pad.l + ((n - 1) / (HISTORY_LEN - 1)) * cw;
+    let bvY = pad.t + ch - ((dVolt[n - 1] - vMin) / (vMax - vMin)) * ch;
+    let biY = pad.t + ch - ((dCurr[n - 1] - iMin) / (iMax - iMin)) * ch;
+    if (Math.abs(bvY - biY) < 24) biY = bvY + (biY >= bvY ? 24 : -24);
+    const drawBadge = (text, y, color) => {
+      ctx.font = '600 12px ' + MONO_STACK;
+      const tw = ctx.measureText(text).width;
+      const bw = tw + 14, bh = 19;
+      const bx = Math.max(pad.l + 2, Math.min(xEnd + 8, pad.l + cw - bw - 4)); // clamp inside the plot
+      const by = Math.min(Math.max(y - bh / 2, pad.t + 2), pad.t + ch - bh - 2);
+      chartRR(bx, by, bw, bh, 2);
+      ctx.fillStyle = color; ctx.fill();
+      ctx.fillStyle = PAL.badgeInk; ctx.textAlign = 'left';
+      ctx.fillText(text, bx + 7, by + 14);
+    };
+    drawBadge(dVolt[n - 1].toFixed(3) + ' V', bvY, PAL.volt);
+    drawBadge(dCurr[n - 1].toFixed(3) + ' A', biY, PAL.curr);
   }
 
-  function drawLine(data, min, max, color) {
-    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    ctx.beginPath();
-    for (let k = 0; k < n; k++) {
-      const x = pad.l + (k / (HISTORY_LEN - 1)) * cw;
-      const y = pad.t + ch - ((data[k] - min) / (max - min)) * ch;
-      k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+  // PAUSED tag — display window is frozen
+  if (chartPaused) {
+    ctx.font = '700 12px ' + MONO_STACK;
+    const ptxt = 'PAUSED';
+    const ptw = ctx.measureText(ptxt).width;
+    const pbw = ptw + 18, pbh = 22;
+    const pbx = pad.l + cw - pbw - 10, pby = pad.t + 10;
+    chartRR(pbx, pby, pbw, pbh, 2);
+    ctx.fillStyle = PAL.pausedBg; ctx.fill();
+    ctx.strokeStyle = PAL.pausedBorder; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = PAL.volt; ctx.textAlign = 'left';
+    ctx.fillText(ptxt, pbx + 9, pby + 15);
   }
-
-  drawFill(voltHist, vMin, vMax, '#f5c542');
-  drawFill(currHist, iMin, iMax, '#e07b39');
-  drawLine(voltHist, vMin, vMax, '#f5c542');
-  drawLine(currHist, iMin, iMax, '#e07b39');
 }
 
 /* ── Chart hover tooltip ──────────────────────────────────── */
 canvas.addEventListener('mousemove', (e) => {
-  if (voltHist.length < 2) { $tooltip.style.display = 'none'; return; }
+  // Inspect the displayed window — the frozen snapshot while paused
+  const dVolt = chartPaused ? pausedVolt : voltHist;
+  const dCurr = chartPaused ? pausedCurr : currHist;
+  if (dVolt.length < 2) { $tooltip.style.display = 'none'; return; }
   const rect = canvas.getBoundingClientRect();
   const parent = canvas.parentElement;
-  const w = parent.clientWidth - 16;
-  const h = parent.clientHeight - 16;
-  const pad = { l: 56, r: 56, t: 20, b: 28 };
+  const w = parent.clientWidth;
+  const h = parent.clientHeight;
+  const pad = chartPadFor(w);
   const cw = w - pad.l - pad.r;
   const ch = h - pad.t - pad.b;
   const mx = e.clientX - rect.left;
@@ -612,9 +1056,9 @@ canvas.addEventListener('mousemove', (e) => {
   }
 
   const frac = (mx - pad.l) / cw;
-  const idx = Math.min(Math.max(Math.round(frac * (HISTORY_LEN - 1)), 0), voltHist.length - 1);
-  const v = voltHist[idx];
-  const i = currHist[idx];
+  const idx = Math.min(Math.max(Math.round(frac * (HISTORY_LEN - 1)), 0), dVolt.length - 1);
+  const v = dVolt[idx];
+  const i = dCurr[idx];
   if (v === undefined) { $tooltip.style.display = 'none'; return; }
 
   $tooltip.innerHTML = v.toFixed(3) + ' V<br>' + i.toFixed(3) + ' A<br>' + (v * i).toFixed(2) + ' W';
@@ -623,10 +1067,10 @@ canvas.addEventListener('mousemove', (e) => {
   // Position tooltip, flip if near edge
   const tipW = $tooltip.offsetWidth;
   const tipH = $tooltip.offsetHeight;
-  let tx = e.clientX - rect.left + 12;
-  let ty = e.clientY - rect.top - tipH - 8;
-  if (tx + tipW > w) tx = e.clientX - rect.left - tipW - 12;
-  if (ty < 0) ty = e.clientY - rect.top + 16;
+  let tx = mx + 12;
+  let ty = my - tipH - 8;
+  if (tx + tipW > w) tx = mx - tipW - 12;
+  if (ty < 0) ty = my + 16;
   $tooltip.style.left = tx + 'px';
   $tooltip.style.top = ty + 'px';
 
@@ -647,20 +1091,62 @@ let chartHoverIdx = -1;
 const _origDrawChart = drawChart;
 drawChart = function() {
   _origDrawChart();
-  if (chartHoverIdx < 0 || chartHoverIdx >= voltHist.length) return;
+  const dLen = (chartPaused ? pausedVolt : voltHist).length;
+  if (chartHoverIdx < 0 || chartHoverIdx >= dLen) return;
   const parent = canvas.parentElement;
-  const w = parent.clientWidth - 16;
-  const h = parent.clientHeight - 16;
-  const pad = { l: 56, r: 56, t: 20, b: 28 };
+  const w = parent.clientWidth;
+  const h = parent.clientHeight;
+  if (w < 50 || h < 50) return; // hidden/collapsed chart — base draw bailed too
+  const pad = chartPadFor(w);
   const cw = w - pad.l - pad.r;
   const ch = h - pad.t - pad.b;
   const x = pad.l + (chartHoverIdx / (HISTORY_LEN - 1)) * cw;
-  ctx.strokeStyle = '#ffffff30';
+  ctx.strokeStyle = PAL.crosshair;
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
   ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
   ctx.setLineDash([]);
 };
+
+/* ── Chart pause + CSV export ─────────────────────────────── */
+function togglePause() {
+  chartPaused = !chartPaused;
+  if (chartPaused) { // freeze the DISPLAYED window; live hist keeps filling
+    pausedVolt = voltHist.slice();
+    pausedCurr = currHist.slice();
+    pausedTime = timeHist.slice();
+    pausedMarkers = chartMarkers.map(m => ({ t: m.t, label: m.label, key: m.key }));
+  }
+  $pauseBtn.textContent = chartPaused ? 'Resume' : 'Pause';
+  $pauseBtn.classList.toggle('active', chartPaused);
+  chartDirty = true; // resume jumps straight back to live
+}
+
+function exportCsv() {
+  if (!sessionLog.length) { logErr('No samples logged yet — connect and stream first.'); return; }
+  const rows = new Array(sessionLog.length);
+  for (let k = 0; k < sessionLog.length; k++) {
+    const r = sessionLog[k];
+    rows[k] = r[0] + ',' + r[1] + ',' + r[2] + ',' + r[3];
+  }
+  const csv = 'timestamp,voltage_V,current_A,power_W\n' + rows.join('\n') + '\n';
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const d = new Date(), p2 = x => String(x).padStart(2, '0');
+  a.download = 'axxpd_log_' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) +
+               '_' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '.csv';
+  a.href = url;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/* Initial axes render + redraw on resize / once webfonts arrive */
+chartDirty = true;
+window.addEventListener('resize', () => { chartDirty = true; });
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { chartDirty = true; });
 
 /* ── Reconnect ─────────────────────────────────────────────── */
 async function attemptReconnect() {
@@ -690,7 +1176,7 @@ async function attemptReconnect() {
 
 /* ── Controls ──────────────────────────────────────────────── */
 function updateOutputBtn() {
-  $outBtn.textContent = outputOn ? 'Output ON' : 'Output OFF';
+  $outText.textContent = outputOn ? 'OUTPUT ON' : 'OUTPUT OFF';
   $outBtn.classList.toggle('on', outputOn);
   $outBtn.classList.toggle('off', !outputOn);
 }
@@ -786,6 +1272,115 @@ function appendLog(cls, msg) {
 }
 function clearTerminal() { $log.innerHTML = ''; }
 
+/* ── PD trace ──────────────────────────────────────────────── */
+// '#PD <t_ms> <RX|TX> <SOP|SOPP> <hdr> <NAME> <ndo>[ <do0>]' from the firmware
+// trace ring. GoodCRC is never traced. Also: '#PD <t> <RX|TX> HARDRESET' and
+// '#PD <t> OVF <lost>'. These lines bypass the terminal (10-30 per negotiation).
+const $pdLog = document.getElementById('pdLog');
+const $pdChevron = document.getElementById('pdChevron');
+const $pdCount = document.getElementById('pdCount');
+const $pdEnBtn = document.getElementById('pdEnBtn');
+
+$pdLog.addEventListener('scroll', () => {
+  pdAutoScroll = $pdLog.scrollHeight - $pdLog.scrollTop - $pdLog.clientHeight < 30;
+});
+
+// Chart marker events: NAME -> short label (red for the two failure-ish ones)
+const PD_MARKER_LABELS = {
+  Request: 'REQ', Accept: 'ACC', Reject: 'REJ', PS_RDY: 'RDY',
+  EPR_Mode: 'EPR', EPR_Request: 'EREQ', Soft_Reset: 'SRST', HARDRESET: 'HRST', Alert: 'ALRT'
+};
+const PD_MARKER_RED = { HARDRESET: true, Reject: true };
+
+// key: semantic palette name ('accent'|'red'|'volt'), resolved via PAL at draw time
+function pushMarker(label, key) {
+  chartMarkers.push({ t: Date.now(), label, key });
+  while (chartMarkers.length > MARKER_CAP) chartMarkers.shift();
+  if (timeHist.length) {
+    while (chartMarkers.length && chartMarkers[0].t < timeHist[0]) chartMarkers.shift();
+  }
+  if (!chartPaused) chartDirty = true;
+}
+
+function pdNameMarker(name) {
+  const label = PD_MARKER_LABELS[name];
+  if (!label) return;
+  pushMarker(label, PD_MARKER_RED[name] ? 'red' : 'accent');
+}
+
+// '#EVT CONTRACT <desc>' -> contract marker; first voltage-looking token as label
+function evtMarker(line) {
+  if (!line.startsWith('#EVT CONTRACT')) return;
+  if (line.slice(13).trim() === 'NONE') { pushMarker('LOST', 'red'); return; } // contract lost
+  const m = line.slice(13).match(/(\d+(?:\.\d+)?)\s*V\b/i);
+  pushMarker(m ? m[1] + 'V' : 'CT', 'volt');
+}
+
+function parsePdTrace(line) {
+  const tok = line.split(/\s+/); // tok[0] === '#PD'
+  if (tok.length < 3) return;
+  const t = tok[1];
+  if (tok[2] === 'OVF') {
+    pdAppendRow(mkSpan('ovf', '— ring overflow, ' + (tok[3] || '?') + ' messages lost —'));
+    return;
+  }
+  const dir = tok[2]; // RX | TX
+  if (tok[3] === 'HARDRESET') {
+    pdCount++;
+    pdAppendRow(mkSpan('meta', String(t).padStart(8) + '  '), mkSpan('hard', dir + '  HARDRESET'));
+    pdNameMarker('HARDRESET');
+    return;
+  }
+  if (tok.length < 7) return;
+  const sop = tok[3], hdr = tok[4], name = tok[5], ndo = tok[6], do0 = tok[7];
+  pdCount++;
+  let meta = 'hdr=' + hdr + ' ndo=' + ndo;
+  if (do0 !== undefined) meta += ' do0=' + do0;
+  if (sop === 'SOPP') meta += " SOP'";
+  pdAppendRow(
+    mkSpan('meta', String(t).padStart(8) + '  '),
+    mkSpan(dir === 'TX' ? 'dir-tx' : 'dir-rx', dir + '  ' + name + '  '),
+    mkSpan('meta', meta)
+  );
+  pdNameMarker(name);
+}
+
+function mkSpan(cls, text) {
+  const s = document.createElement('span');
+  s.className = cls;
+  s.textContent = text;
+  return s;
+}
+
+function pdAppendRow(...spans) {
+  const div = document.createElement('div');
+  for (const s of spans) div.appendChild(s);
+  $pdLog.appendChild(div);
+  while ($pdLog.childElementCount > 400) $pdLog.removeChild($pdLog.firstChild);
+  if (pdAutoScroll) $pdLog.scrollTop = $pdLog.scrollHeight;
+  $pdCount.textContent = pdCount > 0 ? pdCount + ' msgs' : '';
+}
+
+function pdToggle() { collapseToggle('pd'); } // generic collapse; expand re-scrolls (onExpand)
+
+function pdUpdateBtn() { $pdEnBtn.textContent = pdTraceOn ? 'Disable' : 'Enable'; }
+
+function pdTraceToggle() {
+  if (updaterActive) return; // the firmware updater owns the port
+  if (!port || !connected) return; // sendLine would silently no-op
+  pdTraceOn = !pdTraceOn;
+  sendLine(pdTraceOn ? 'pdtrace on' : 'pdtrace off');
+  pdUpdateBtn();
+}
+
+function pdClear() {
+  $pdLog.innerHTML = '';
+  pdCount = 0;
+  $pdCount.textContent = '';
+  chartMarkers.length = 0;
+  chartDirty = true;
+}
+
 /* ── Firmware update ───────────────────────────────────────── */
 // Talks the bootloader's line-based upload protocol over the same CDC port.
 // While updaterActive is set, the normal dashboard I/O (read loop restart,
@@ -837,11 +1432,7 @@ function hex8(x) { return (x >>> 0).toString(16).padStart(8, '0'); }
 function fwSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 /* ── Updater UI helpers ───────────────────────────────────── */
-function fwToggle() {
-  const open = $fwBody.style.display === 'none';
-  $fwBody.style.display = open ? '' : 'none';
-  $fwChevron.classList.toggle('open', open);
-}
+function fwToggle() { collapseToggle('fw'); } // generic collapse
 
 function fwSetPhase(text, pct) {
   $fwPhase.textContent = text;
@@ -864,7 +1455,9 @@ function fwLog(msg, isErr) {
 function fwUpdateButtons() {
   $fwFlashBtn.disabled = !(connected && fwFileInfo && !fwUpdating && !updaterActive);
   $btn.disabled = fwUpdating || updaterActive;
+  $outBtn.disabled = !connected || updaterActive;
   $cmd.disabled = updaterActive;
+  $pdEnBtn.disabled = updaterActive; // no pdtrace traffic during a firmware update
 }
 
 function fwUiBusy(busy) {
@@ -1119,7 +1712,7 @@ async function fwFlash() {
     }
     await fwSleep(300); // device resets right after +FWUP
     await fwCloseAppPort();
-    $stxt.textContent = 'Updating firmware';
+    $stxt.textContent = 'UPDATING';
     await fwRunSession();
   } catch (e) {
     // Once 'fwup' is out the device resets into the bootloader no matter
@@ -1148,7 +1741,7 @@ async function fwRetry() {
   try {
     await fwCloseBlPort();  // in case a previous session left the port half-open
     await fwCloseAppPort();
-    $stxt.textContent = 'Updating firmware';
+    $stxt.textContent = 'UPDATING';
     await fwRunSession();   // device is already in bootloader — skip fwup
   } catch (e) {
     await fwFail(e);
@@ -1236,7 +1829,7 @@ async function fwFail(e) {
   const cancelled = fwCancelRequested || (e && e.message === 'cancelled');
   fwUpdating = false;
   try { await fwCloseBlPort(); } catch {}
-  $stxt.textContent = 'Disconnected';
+  $stxt.textContent = 'OFFLINE';
   if (fwStep === 'restart') {
     // Past +BOOT the image is flashed and verified — the device is running
     // the new app, it just never re-enumerated for us. Retry would send
@@ -1278,6 +1871,140 @@ async function fwCancel() {
   fwUiBusy(false);
   $fwRetryBtn.style.display = '';
   fwSetPhase('Update abandoned. Power-cycling returns the device to the previous firmware only if the app is still intact — after an interrupted flash it waits in update mode until a successful update. Click Retry to flash again.', null);
+}
+
+/* ── Collapsible panels (generic) ──────────────────────────── */
+// One mechanism for all six panels; pdToggle()/fwToggle() delegate here.
+// Headers are real tab stops (tabindex=0, role=button): Enter/Space toggles.
+// State persists in localStorage; HTML inline display is the default
+// (PD trace + Firmware Update start collapsed, the rest expanded).
+const COLLAPSE = {
+  readings: { panel: 'readingsPanel', head: 'readingsHead', body: 'readingsBody', chev: 'readingsChevron' },
+  controls: { panel: 'controlsPanel', head: 'controlsHead', body: 'controlsBody', chev: 'controlsChevron' },
+  chart:    { panel: 'chartPanel', head: 'chartHead', body: 'chartBody', chev: 'chartChevron',
+              onExpand: () => { chartDirty = true; } },           // drawing no-ops while hidden
+  pd:       { panel: 'pdPanel', head: 'pdHead', body: 'pdLog', chev: 'pdChevron',
+              onExpand: () => { $pdLog.scrollTop = $pdLog.scrollHeight; } }, // rows appended while collapsed couldn't scroll
+  term:     { panel: 'termPanel', head: 'termHead', body: 'termBody', chev: 'termChevron',
+              onExpand: () => { $log.scrollTop = $log.scrollHeight; } },
+  fw:       { panel: 'fwPanel', head: 'fwHead', body: 'fwBody', chev: 'fwChevron' },
+};
+for (const key in COLLAPSE) {
+  const c = COLLAPSE[key];
+  c.$panel = document.getElementById(c.panel);
+  c.$head = document.getElementById(c.head);
+  c.$body = document.getElementById(c.body);
+  c.$chev = document.getElementById(c.chev);
+}
+
+function collapseSet(key, collapsed, persist) {
+  const c = COLLAPSE[key];
+  c.$panel.classList.toggle('collapsed', collapsed);
+  c.$body.style.display = collapsed ? 'none' : '';
+  // A resize handle that sits as the body's next sibling (pd log, chart area)
+  // must hide/show with it; handles INSIDE a body (terminal) follow automatically.
+  const sib = c.$body.nextElementSibling;
+  if (sib && sib.classList.contains('rs-handle')) sib.style.display = collapsed ? 'none' : '';
+  c.$chev.classList.toggle('open', !collapsed);
+  c.$head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  if (persist) { try { localStorage.setItem('axxpd.col.' + key, collapsed ? '1' : '0'); } catch {} }
+  if (!collapsed && c.onExpand) c.onExpand();
+}
+
+function collapseToggle(key) {
+  collapseSet(key, !COLLAPSE[key].$panel.classList.contains('collapsed'), true);
+}
+
+// Inline onkeydown on the headers. Key events from the header's own buttons
+// (Enable/Clear/Pause/CSV) bubble through here with target !== currentTarget
+// and must not toggle the panel.
+function collapseHeadKey(e, key) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); collapseToggle(key); }
+}
+
+function collapseRestore() {
+  for (const key in COLLAPSE) {
+    const c = COLLAPSE[key];
+    let collapsed = c.$body.style.display === 'none'; // markup default
+    try {
+      const s = localStorage.getItem('axxpd.col.' + key);
+      if (s === '0' || s === '1') collapsed = (s === '1');
+    } catch {}
+    collapseSet(key, collapsed, false);
+  }
+}
+collapseRestore();
+
+/* ── Resizable areas: persist dragged heights ──────────────── */
+// The three native resize:vertical elements. Restored values are re-clamped
+// to [min, maxFrac*viewport] so a stale value can't pin a log off-screen.
+const RESIZE_SAVE = [
+  { el: $log,   key: 'termLog',    colKey: 'term',  min: 120, maxFrac: 0.80 },
+  { el: $pdLog, key: 'pdLog',      colKey: 'pd',    min: 80,  maxFrac: 0.75 },
+  { el: COLLAPSE.chart.$panel, key: 'chartPanel', colKey: 'chart', min: 200, maxFrac: 0.90 },
+];
+
+function resizeRestore() {
+  const vh = window.innerHeight || 800;
+  for (const r of RESIZE_SAVE) {
+    try {
+      const v = parseFloat(localStorage.getItem('axxpd.h.' + r.key));
+      if (isFinite(v) && v > 0)
+        r.el.style.height = Math.round(Math.min(Math.max(v, r.min), vh * r.maxFrac)) + 'px';
+    } catch {}
+  }
+}
+resizeRestore();
+
+let resizeSaveTimer = null;
+function resizeSaveFlush() {
+  resizeSaveTimer = null;
+  for (const r of RESIZE_SAVE) {
+    if (COLLAPSE[r.colKey].$panel.classList.contains('collapsed')) continue; // header-only height — not a user size
+    const h = r.el.offsetHeight;
+    if (!h) continue; // hidden — never persist 0
+    try { localStorage.setItem('axxpd.h.' + r.key, String(h)); } catch {}
+  }
+}
+if (typeof ResizeObserver === 'function') {
+  const ro = new ResizeObserver((entries) => {
+    // drawChart reads parent.clientWidth/Height every frame — a dirty flag is enough
+    for (const en of entries) if (en.target === COLLAPSE.chart.$panel) chartDirty = true;
+    if (resizeSaveTimer) clearTimeout(resizeSaveTimer);
+    resizeSaveTimer = setTimeout(resizeSaveFlush, 400); // debounce the localStorage writes
+  });
+  for (const r of RESIZE_SAVE) ro.observe(r.el);
+}
+
+/* Drag-to-resize via the full-width .rs-handle bars (the native corner grip was
+   hidden under the scrollbars and effectively undiscoverable). */
+const RS_BY_KEY = {}; for (const r of RESIZE_SAVE) RS_BY_KEY[r.key] = r;
+for (const h of document.querySelectorAll('.rs-handle')) {
+  const r = RS_BY_KEY[h.dataset.rs];
+  if (!r) continue;
+  h.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    h.setPointerCapture(e.pointerId);
+    h.classList.add('dragging');
+    const startY = e.clientY, startH = r.el.offsetHeight;
+    const vh = window.innerHeight || 800;
+    const move = (ev) => {
+      const nh = Math.round(Math.min(Math.max(startH + (ev.clientY - startY), r.min), vh * r.maxFrac));
+      r.el.style.height = nh + 'px';
+      if (r.el === COLLAPSE.chart.$panel) chartDirty = true;
+    };
+    const up = () => {
+      h.classList.remove('dragging');
+      h.removeEventListener('pointermove', move);
+      h.removeEventListener('pointerup', up);
+      h.removeEventListener('pointercancel', up);
+      resizeSaveFlush();
+    };
+    h.addEventListener('pointermove', move);
+    h.addEventListener('pointerup', up);
+    h.addEventListener('pointercancel', up);
+  });
 }
 </script>
 </body>

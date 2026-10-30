@@ -49,6 +49,87 @@ static void dbg(const char* msg) {
 }
 
 // ---------------------------------------------------------------------------
+// PD message trace ring (CLI 'pdtrace'; see declarations in ucpd_driver.h)
+//
+// Producers run in BOTH the UCPD ISR (priority 0) and the main loop
+// (req_transmit / req_hr_send); the consumer is cli_poll(). Push and pop
+// therefore each wrap their critical section in PRIMASK save/disable/restore.
+// A push is a ~12-byte copy — a few cycles of masked time, acceptable even
+// against the ISR GoodCRC fast path.
+// ---------------------------------------------------------------------------
+
+volatile bool g_pdtrace_enabled = false;   // gates ALL tap points; default OFF
+
+static constexpr uint32_t PDTRACE_RING = 32;   // power of two (index = count % RING)
+static PdTraceEntry pdtrace_ring_[PDTRACE_RING];
+static volatile uint32_t pdtrace_head_ = 0;        // total pushes (writer)
+static volatile uint32_t pdtrace_tail_ = 0;        // total pops (reader)
+static volatile uint16_t pdtrace_lost_ = 0;        // overwrites since last OVF line
+static volatile uint32_t pdtrace_lost_total_ = 0;  // overwrites since enable
+static volatile uint32_t pdtrace_captured_ = 0;    // pushes since enable
+
+static void pdtrace_push(uint16_t hdr, uint32_t do0, uint8_t flags, uint8_t kind) {
+    uint32_t prim = __get_PRIMASK();
+    __disable_irq();
+    if (pdtrace_head_ - pdtrace_tail_ >= PDTRACE_RING) {
+        pdtrace_tail_ = pdtrace_tail_ + 1;      // full: overwrite oldest
+        if (pdtrace_lost_ != 0xFFFF) pdtrace_lost_ = pdtrace_lost_ + 1;
+        pdtrace_lost_total_ = pdtrace_lost_total_ + 1;
+    }
+    PdTraceEntry& e = pdtrace_ring_[pdtrace_head_ % PDTRACE_RING];
+    e.t_ms  = HAL_GetTick();
+    e.do0   = do0;
+    e.hdr   = hdr;
+    e.flags = flags;
+    e.kind  = kind;
+    pdtrace_head_ = pdtrace_head_ + 1;
+    pdtrace_captured_ = pdtrace_captured_ + 1;
+    __set_PRIMASK(prim);
+}
+
+bool pdtrace_pop(PdTraceEntry& e) {
+    uint32_t prim = __get_PRIMASK();
+    __disable_irq();
+    bool have = (pdtrace_head_ != pdtrace_tail_);
+    if (have) {
+        e = pdtrace_ring_[pdtrace_tail_ % PDTRACE_RING];
+        pdtrace_tail_ = pdtrace_tail_ + 1;
+    }
+    __set_PRIMASK(prim);
+    return have;
+}
+
+uint16_t pdtrace_take_lost() {
+    uint32_t prim = __get_PRIMASK();
+    __disable_irq();
+    uint16_t n = pdtrace_lost_;
+    pdtrace_lost_ = 0;
+    __set_PRIMASK(prim);
+    return n;
+}
+
+void pdtrace_readd_lost(uint16_t n) {
+    uint32_t prim = __get_PRIMASK();
+    __disable_irq();
+    uint32_t sum = (uint32_t)pdtrace_lost_ + n;
+    pdtrace_lost_ = (sum > 0xFFFF) ? 0xFFFF : (uint16_t)sum;
+    __set_PRIMASK(prim);
+}
+
+void pdtrace_reset() {
+    uint32_t prim = __get_PRIMASK();
+    __disable_irq();
+    pdtrace_tail_ = pdtrace_head_;    // discard stale entries
+    pdtrace_lost_ = 0;
+    pdtrace_lost_total_ = 0;
+    pdtrace_captured_ = 0;
+    __set_PRIMASK(prim);
+}
+
+uint32_t pdtrace_captured()   { return pdtrace_captured_; }
+uint32_t pdtrace_lost_total() { return pdtrace_lost_total_; }
+
+// ---------------------------------------------------------------------------
 // Construction + setup
 // ---------------------------------------------------------------------------
 
@@ -433,6 +514,24 @@ void UcpdDriver::req_transmit() {
     LL_UCPD_SetTxMode(ucpd_, LL_UCPD_TXMODE_NORMAL);
     LL_UCPD_WriteTxPaySize(ucpd_, total);
     setup_tx_dma(tx_buf_, total);
+
+    // PD message trace (CLI 'pdtrace'): capture only after the last abort
+    // path above (CH2 acquire, RXMSGEND backoff) — an earlier tap logged TX
+    // attempts that never hit the wire, and the PRL retry logged them again.
+    // pdtrace_push saves/restores PRIMASK, so the masked context here is
+    // safe. req_transmit never sends GoodCRC (those go out from the ISR fast
+    // path), so no GoodCRC filter is needed.
+    if (g_pdtrace_enabled) {
+        uint32_t do0 = 0;
+        if (payload >= 4) {
+            do0 = (uint32_t)tx_buf_[2]
+                | ((uint32_t)tx_buf_[3] << 8)
+                | ((uint32_t)tx_buf_[4] << 16)
+                | ((uint32_t)tx_buf_[5] << 24);
+        }
+        pdtrace_push(chunk.header.raw_value, do0, PDTRACE_F_TX, PDTRACE_KIND_MSG);
+    }
+
     LL_UCPD_SendMessage(ucpd_);
     NVIC_EnableIRQ(UCPD1_IRQn);
 }
@@ -454,6 +553,7 @@ bool UcpdDriver::is_set_bist_done() { return true; }
 void UcpdDriver::req_hr_send() {
     hr_sent_ = false;
     LL_UCPD_SendHardReset(ucpd_);
+    if (g_pdtrace_enabled) pdtrace_push(0, 0, PDTRACE_F_TX, PDTRACE_KIND_HR);
     dbg("[UCPD] HR send\r\n");
 }
 
@@ -601,6 +701,31 @@ void UcpdDriver::irq_handle_rxmsgend() {
         rx_ordset_ = ordset;   // debug only
     }
 
+    // First data object (bytes 2..5, little-endian) — shared by the rx_log
+    // diagnostic ring and the pdtrace capture. Extracted BEFORE the RX DMA
+    // restart so a fast back-to-back message cannot overwrite the bytes.
+    uint32_t do0 = 0;
+    if (size >= 6) {
+        do0 = (uint32_t)dma_buf_[2]
+            | ((uint32_t)dma_buf_[3] << 8)
+            | ((uint32_t)dma_buf_[4] << 16)
+            | ((uint32_t)dma_buf_[5] << 24);
+    }
+
+    // PD message trace (CLI 'pdtrace'): capture SOP + SOP' messages. GoodCRC
+    // (either SOP flavor: ext=0, type=1, ndo=0) is deliberately NOT traced —
+    // it doubles the traffic and carries no protocol insight. Note is_goodcrc
+    // above only classifies SOP (it feeds the TX-ack match below), so check
+    // the header pattern directly here to cover SOP' GoodCRCs too.
+    if (g_pdtrace_enabled && (is_sop || is_sop1) && size >= 2) {
+        bool gcrc = ((raw_hdr & 0x801F) == 0x0001) &&
+                    (((raw_hdr >> 12) & 0x07) == 0);
+        if (!gcrc) {
+            pdtrace_push(raw_hdr, do0,
+                         is_sop1 ? PDTRACE_F_SOPP : 0, PDTRACE_KIND_MSG);
+        }
+    }
+
     // Restart RX DMA (writes to dma_buf_; forwarded data is already queued)
     LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_1);
     LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_1, RX_BUF_SIZE);
@@ -617,14 +742,7 @@ void UcpdDriver::irq_handle_rxmsgend() {
         rx_log[i].ordset = ordset;
         rx_log[i].size = size;
         rx_log[i].hdr = raw_hdr;
-        if (size >= 6) {
-            rx_log[i].do0 = (uint32_t)dma_buf_[2]
-                          | ((uint32_t)dma_buf_[3] << 8)
-                          | ((uint32_t)dma_buf_[4] << 16)
-                          | ((uint32_t)dma_buf_[5] << 24);
-        } else {
-            rx_log[i].do0 = 0;
-        }
+        rx_log[i].do0 = do0;
     }
 
     // SOP' (cable e-marker emulation) — respond to Discover_Identity VDM
@@ -770,6 +888,20 @@ void UcpdDriver::irq_handle_txmsgsent() {
     if (cable_goodcrc_tx_pending_) {
         cable_goodcrc_tx_pending_ = false;
 
+        // PD message trace (CLI 'pdtrace'): the SOP' VDM ACK built by
+        // cable_emu — header in cable_tx_buf_[0..1] LE, first VDO in
+        // bytes 2..5 (cable_emu_build_response layout).
+        if (g_pdtrace_enabled && cable_tx_size_ >= 6) {
+            uint16_t hdr = static_cast<uint16_t>(
+                cable_tx_buf_[0] | (cable_tx_buf_[1] << 8));
+            uint32_t do0 = (uint32_t)cable_tx_buf_[2]
+                         | ((uint32_t)cable_tx_buf_[3] << 8)
+                         | ((uint32_t)cable_tx_buf_[4] << 16)
+                         | ((uint32_t)cable_tx_buf_[5] << 24);
+            pdtrace_push(hdr, do0, PDTRACE_F_TX | PDTRACE_F_SOPP,
+                         PDTRACE_KIND_MSG);
+        }
+
         LL_DMA_ConfigAddresses(DMA1, LL_DMA_CHANNEL_2,
             reinterpret_cast<uint32_t>(cable_tx_buf_),
             reinterpret_cast<uint32_t>(&ucpd_->TXDR),
@@ -848,6 +980,7 @@ void UcpdDriver::irq_handle_txmsgabt() {
 void UcpdDriver::irq_handle_rxhrstdet() {
     ucpd_rxhrstdet_count++;
     LL_UCPD_ClearFlag_RxHRST(ucpd_);
+    if (g_pdtrace_enabled) pdtrace_push(0, 0, 0, PDTRACE_KIND_HR);
 
     // Cancel any in-flight cable_emu TX and reset message ID counter.
     cable_goodcrc_tx_pending_ = false;
