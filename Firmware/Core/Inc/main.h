@@ -104,6 +104,7 @@ extern volatile float g_peak_power_w;
 #define FAULT_THERMAL         11
 /* 12 = FAULT_INA_SENSOR (defined in main.c) */
 #define FAULT_INA310          13   /* INA310 fast-trip overcurrent (hardware rev 1.4) */
+#define FAULT_VOUT_LOST       14   /* output collapsed while ON — a tier cut it but its alert was missed (defense-in-depth) */
 
 #define FAULT_LOG_SIZE  8
 

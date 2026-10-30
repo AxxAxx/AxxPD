@@ -286,6 +286,15 @@ static uint8_t g_ina_recover_fail_cycles = 0;  /* recoveries with no good read b
  * itself (see swovp_ref below). */
 #define OVP_SW_SUSTAIN_MS         1000U
 
+/* [FIX 2026-10-30] "Output lost while ON" watchdog sustain time. Measured VOUT
+ * must stay collapsed (<40% of the contract) this long — with the output enabled
+ * and no OCP retry in progress — before latching. Defense-in-depth backstop for a
+ * hardware trip (e.g. the LTC4368 breaker latch) whose brief FLT alert pulse is
+ * missed by the edge-triggered EXTI. Long enough to clear LTC4368 soft-start and
+ * any legitimate sag; short enough to annunciate promptly instead of sitting
+ * silently "ON" over a dead rail. */
+#define VOUT_COLLAPSE_MS          200U
+
 /* [FIX 2026-08-01] Reset-cause capture + abnormal-reboot autostart safety.
  * g_reset_cause holds the RCC->CSR reset flags (RCC_CSR_xxxRSTF bits) captured
  * at the very top of main() before they are cleared via RMVF. Non-static so
@@ -954,6 +963,54 @@ int main(void)
                       }
                   } else {
                       swovp_since = 0U;
+                  }
+              }
+              /* [FIX 2026-10-30] Defense-in-depth: output commanded ON but the
+               * measured output has collapsed. A protection tier can cut the
+               * output in HARDWARE while its alert never reaches firmware: the
+               * LTC4368 FLT pin only pulses briefly at fault onset and de-asserts
+               * once the FETs are off, so the edge-triggered EXTI's noise-reject
+               * re-read (see HAL_GPIO_EXTI_Callback) can discard a real trip; the
+               * INA310 fast-trip can likewise be masked once another fault latches
+               * first. Symptom (seen on bench, rev 1.4 bring-up): a dead short
+               * cuts the output in hardware but the UI keeps showing "ON" over a
+               * dead rail with no fault/beep/recovery. Catch it by the symptom:
+               * with an active contract and the output on, a sustained collapse of
+               * measured VOUT to <40% of the contract means the output path opened
+               * without us seeing the alert -> latch FAULT_VOUT_LOST so it
+               * annunciates. Gating avoids false trips: ocp_retry_count==0 &&
+               * !ocp_retry_pending leaves the OCP retry state machine (incl. the
+               * large-capacitor dV-progress ride-through, which cycles the output
+               * over many retries) fully in charge — the watchdog only arms when no
+               * retry sequence is running (ocp_retry_count stays >0 until a full
+               * OCP_RETRY_RESET_MS of survival). FIXED contracts only
+               * (!axxpd_is_pps_active) so a PPS/AVS CC-knee sag can't look like a
+               * collapse. The enclosing block already requires a fresh valid reading
+               * and excludes the suppression window (every voltage step opens a 2 s
+               * window). A voltage DOWN-step parks VOUT ABOVE the new contract
+               * (never <40%). And the collapse must persist VOUT_COLLAPSE_MS
+               * continuously. NOTE: 3.3 V PPS (nv<=4) is intentionally not covered
+               * here — the INA310 fast-trip is the primary catcher at every contract;
+               * this is only a backstop for a missed alert on a FIXED rail. */
+              {
+                  static uint32_t vlost_since = 0U;
+                  float nv = axxpd_get_negotiated_v();  /* contract V, 0 if none */
+                  if (ocp_retry_count == 0U && !ocp_retry_pending &&
+                      !axxpd_is_pps_active() && nv > 4.0f &&
+                      g_ina_reading.voltage_v < (nv * 0.40f)) {
+                      if (vlost_since == 0U) vlost_since = now ? now : 1U;
+                      else if ((now - vlost_since) >= VOUT_COLLAPSE_MS) {
+                          vlost_since = 0U;
+                          g_hw_fault = 1;
+                          g_fault_source = FAULT_VOUT_LOST;
+                          Output_Disable();
+                          g_fault_pending_beep = 1;
+                          FaultLog_Push(FAULT_VOUT_LOST,
+                                        (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
+                                        (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                      }
+                  } else {
+                      vlost_since = 0U;
                   }
               }
               /* Ah limit: accumulated charge exceeds target */

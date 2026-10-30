@@ -11,7 +11,28 @@ to `reboot` first.
 
 ---
 
-## CURRENT STATUS — read this first (2026-10-10, branch `rev1_4_ready`)
+## CURRENT STATUS — read this first (2026-10-30, single branch `main`)
+
+**Branches consolidated to ONE `main`** (was `rev1_4_ready`; `hardware_1_4` / `shunt-3m4` / old
+`main` were merged and deleted). `main` is the production firmware: INA310 latch tier + dV-progress
++ 3.5 mΩ cal (`AXXPD_SHUNT_OHMS 0.0035f`) + the **fix-4 `FAULT_VOUT_LOST` watchdog**
+(output-collapse backstop, "Output lost" / CLI `VOUT_LOST`). Built `0x5B750D6E` / 204736 B,
+**flashed 2026-10-30**.
+
+**Hardware = PRODUCTION-VERIFIED (per Axel, 2026-10-30):** rev-1.4 board with the INA310 CMPOUT
+pull-up reworked to **1.5 kΩ**, **R36 = 5.62 k**, **R5 = 3.5 mΩ single shunt**, and **C11 = 1 nF /
+100 V** (100 V part — **48 V EPR is OK**; the earlier "no 48 V on this unit" 50 V-X7R limit no longer
+applies).
+
+**OPEN known-issue (2026-10-30):** a moderate OVERLOAD (e.g. 9 V into 1 Ω = 9 A on a 9 V/3 A charger,
+3× over) browns out + reboots (BOR, proven via RAM-sentinel SWD test). It sits in a dead zone — above
+the 5.5 A sw-OCP (the charger current-limits *below* it, so OCP never fires) and below the ~13 A fast
+tiers. Fix = enforce the INA228 OCP at the negotiated contract current for fixed PDOs (NOT yet
+implemented; wants advisor + review-panel). Full detail: memory `project_overload_brownout_2026_10_30`.
+
+---
+
+## STATUS 2026-10-10 (historical — pre-consolidation branch structure + ECO detail)
 
 **This branch = `hardware_1_4` (INA310 tier + dV-progress) merged with `shunt-3m4` (3.4 mΩ cal,
 fast retry windows) + the INA310 converted from transparent to LATCH mode.** It is the firmware
@@ -43,9 +64,10 @@ PA0/PA2/PA1/SHDN). Handover: `AxxPD_dev/Documentation/HANDOVER_rev1_4_protection
 
 **⚠ THE BENCH UNIT'S HARDWARE DIVERGES FROM THE SCHEMATIC (2026-10-10 rework, EX-6007 fix):**
 (1) C11 (LTC4368 gate cap) 3.3nF → **1nF** — output slew ~6.4 → ~20 kV/s so converter-input
-loads reach 20 V before their start-up surge; **the fitted 1nF is a Samsung CL10B102KB8NNNC
-(X7R, 50 V) on a node that sits at VBUS+9 V DC (~57 V at 48 V EPR) → contracts ≤28 V are OK,
-NO 48 V on this unit** until a 100 V 1nF (e.g. GRM1555C2A102JA01) is fitted; X7R bias derating
+loads reach 20 V before their start-up surge. **[SUPERSEDED 2026-10-30: C11 is now a 100 V 1nF
+part — 48 V EPR is OK; disregard the 50 V "no 48 V" limit below.]** ~~the fitted 1nF is a Samsung
+CL10B102KB8NNNC (X7R, 50 V) on a node that sits at VBUS+9 V DC (~57 V at 48 V EPR) → contracts
+≤28 V are OK, NO 48 V on this unit~~ until a 100 V 1nF (e.g. GRM1555C2A102JA01) is fitted; X7R bias derating
 makes the effective C ~0.8 nF (slew slightly faster than the 1 nF model — measured fine). (2) Second 6.8 mΩ paralleled on R5 → **3.4 mΩ**, LTC4368
 breaker 7.35 → **14.7 A** (EX-6007PoE start surge >7.35 A even at full 20 V — verified: VBUS
 held, fault said OCP (LTC4368)). Matching INA228 cal (0.0034f, Imax 10 A) is on branch

@@ -1454,6 +1454,7 @@ static void do_protect_status() {
     else if (g_fault_source == FAULT_COMP_OVP)   out(" COMP1_OVP");
     else if (g_fault_source == FAULT_LTC4368)    out(" LTC4368");
     else if (g_fault_source == FAULT_INA310)     out(" INA310_FASTTRIP");
+    else if (g_fault_source == FAULT_VOUT_LOST)  out(" VOUT_LOST");
     else if (g_fault_source == FAULT_TPD4S480)   out(" TPD4S480");
     else if (g_fault_source == FAULT_LM5166_PGOOD) out(" LM5166_PG");
     else if (g_fault_source == FAULT_OPP)        out(" OPP");
