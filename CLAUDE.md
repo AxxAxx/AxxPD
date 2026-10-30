@@ -29,9 +29,13 @@ applies).
 9 A on a 9 V/3 A charger, 3× over) browns out + reboots (BOR, proven via RAM-sentinel SWD test) — a
 dead zone above the 5.5 A sw-OCP (charger current-limits *below* it) and below the ~13 A fast tiers.
 The overload shows as a VOLTAGE SAG, not overcurrent (so a current-OCP-at-contract is the WRONG
-detector — it would nuisance-trip at legitimate full load). Fix = tune the `FAULT_VOUT_LOST` sag
-watchdog: add a current conjunction (VOUT < thr AND I ≥ 0.9 × contract_A) + depth-graded dwell
-(<25 % of contract → ~30 ms; 25-40 % → ~150-200 ms), fixed PDOs only. **Residual limit (document,
+detector — it would nuisance-trip at legitimate full load). Fix (advisor + review-panel
+reconciled, 2026-10-30, committed): tune the `FAULT_VOUT_LOST` sag watchdog — arm on VOUT < 40 % of a
+FIXED contract (voltage-ONLY, so it catches BOTH a dead-open rail from a missed hardware trip *and* a
+CC-fold overload; the 40 % gate already excludes a healthy full load, so no current gate is needed — a
+current conjunction would have blinded the dead-open case). Current is used only to pick the dwell:
+unambiguous dead-open (<25 % & <0.1 A) → 30 ms, a collapse still carrying current → 200 ms. NOT yet
+bench-exercised. **Residual limit (document,
 not a bug):** a full VBUS→0 hard-reset browns out the MCU before any firmware can sample — only an
 LM5166-VIN hold-up cap (board spin) touches that case; you cannot draw 3× a charger's rating. Full
 detail: memory `project_overload_brownout_2026_10_30`.

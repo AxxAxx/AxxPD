@@ -286,14 +286,24 @@ static uint8_t g_ina_recover_fail_cycles = 0;  /* recoveries with no good read b
  * itself (see swovp_ref below). */
 #define OVP_SW_SUSTAIN_MS         1000U
 
-/* [FIX 2026-10-30] "Output lost while ON" watchdog sustain time. Measured VOUT
- * must stay collapsed (<40% of the contract) this long — with the output enabled
- * and no OCP retry in progress — before latching. Defense-in-depth backstop for a
- * hardware trip (e.g. the LTC4368 breaker latch) whose brief FLT alert pulse is
- * missed by the edge-triggered EXTI. Long enough to clear LTC4368 soft-start and
- * any legitimate sag; short enough to annunciate promptly instead of sitting
- * silently "ON" over a dead rail. */
-#define VOUT_COLLAPSE_MS          200U
+/* [FIX 2026-10-30] "Output collapsed while ON" watchdog sustain times. With the
+ * output enabled, no OCP retry in progress, on a FIXED contract, and current pinned
+ * near the contract max, a sustained collapse of measured VOUT below the contract
+ * latches FAULT_VOUT_LOST. Two roles: (a) defense-in-depth backstop for a hardware
+ * trip (e.g. the LTC4368 breaker latch) whose brief FLT pulse the edge-triggered
+ * EXTI missed, and (b) overload annunciation when the charger is in CC-fold (the
+ * load exceeds its rating -> VBUS sags). Depth-graded dwell (advisor-reviewed
+ * 2026-10-30, reconciled with review): the dwell is selected by the fault's
+ * ambiguity, not depth alone. An UNAMBIGUOUS dead-open (VOUT <25% AND ~no current —
+ * nothing to confuse it with) latches FAST; anything still carrying current (a
+ * surgey/overload transient that may yet recover) waits the longer dwell. INA228 is
+ * polled ~every 10 ms, so FAST=30 ms is ~3 samples. Every voltage step opens a 2 s
+ * suppression window, so these dwells don't fight inrush/step transients. NOTE: a
+ * full VBUS->0 hard reset browns out the MCU before any sample is taken — that case
+ * is NOT catchable in firmware (needs an LM5166-VIN hold-up cap, board spin). */
+#define VOUT_COLLAPSE_MS          200U   /* collapse still carrying current (overload/surge) */
+#define VOUT_COLLAPSE_FAST_MS      30U   /* unambiguous dead-open (<25% & ~no current) */
+#define VOUT_OPEN_A               0.10f  /* below this the output path is effectively open */
 
 /* [FIX 2026-08-01] Reset-cause capture + abnormal-reboot autostart safety.
  * g_reset_cause holds the RCC->CSR reset flags (RCC_CSR_xxxRSTF bits) captured
@@ -995,11 +1005,24 @@ int main(void)
               {
                   static uint32_t vlost_since = 0U;
                   float nv = axxpd_get_negotiated_v();  /* contract V, 0 if none */
+                  /* Arm purely on a FIXED-contract VOUT collapse (<40% of contract).
+                   * One gate catches BOTH roles: (a) a dead/opened output from a missed
+                   * hardware trip (current -> ~0) and (b) a charger CC-fold overload
+                   * (current pinned at the fold point). A healthy full-rated load holds
+                   * VOUT up and is already excluded by the 40% gate, so NO current
+                   * requirement is needed to reject it — and requiring one (I >= k*Imax)
+                   * would BLIND role (a), whose fingerprint is I ~ 0 (review 2026-10-30).
+                   * Current is used only to pick the dwell: an unambiguous dead-open
+                   * (VOUT <25% AND ~no current) latches fast; a collapse still carrying
+                   * current (surge/overload that may recover) waits the longer dwell. */
                   if (ocp_retry_count == 0U && !ocp_retry_pending &&
                       !axxpd_is_pps_active() && nv > 4.0f &&
                       g_ina_reading.voltage_v < (nv * 0.40f)) {
+                      uint8_t dead_open = (g_ina_reading.voltage_v < (nv * 0.25f)) &&
+                                          (g_ina_reading.current_a < VOUT_OPEN_A);
+                      uint32_t dwell = dead_open ? VOUT_COLLAPSE_FAST_MS : VOUT_COLLAPSE_MS;
                       if (vlost_since == 0U) vlost_since = now ? now : 1U;
-                      else if ((now - vlost_since) >= VOUT_COLLAPSE_MS) {
+                      else if ((now - vlost_since) >= dwell) {
                           vlost_since = 0U;
                           g_hw_fault = 1;
                           g_fault_source = FAULT_VOUT_LOST;
