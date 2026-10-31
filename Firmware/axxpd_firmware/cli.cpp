@@ -2020,6 +2020,9 @@ static bool try_shortcut(char* line) {
 
     // colortest — draw labeled color swatches to calibrate panel
     if (match1(cmd, "COLORTEST")) {
+        /* [FIX 2026-10-31, Critical] this command blocks the main loop; refuse with
+         * the output live so PD keep-alive / software protections can't be starved. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         /* Standard RGB565 matching color565 in lcd.h */
         #define _c(r,g,b) (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3))
         uint16_t W = _c(255,255,255), K = _c(0,0,0);
@@ -2041,6 +2044,7 @@ static bool try_shortcut(char* line) {
         /* Block here so UI_Update doesn't overwrite the test pattern */
         while (1) {
             IWDG->KR = 0xAAAAU;
+            axxpd_run();          /* keep the PD contract serviced while blocked */
             Buttons_Update();
             Buzzer_Update();
             if (Buttons_GetEvent() != 0) break;
@@ -2064,6 +2068,8 @@ static bool try_shortcut(char* line) {
     // Test colors are chosen so that byte-swapping produces a visibly
     // different color (no palindromes, no pure single-channel values).
     if (match1(cmd, "SWAPTEST")) {
+        /* [FIX 2026-10-31, Critical] blocks the main loop — refuse with output live. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         extern SPI_HandleTypeDef hspi1;
         char b[96];
 
@@ -2155,6 +2161,7 @@ static bool try_shortcut(char* line) {
         // Block so UI_Update doesn't overwrite the test pattern
         while (1) {
             IWDG->KR = 0xAAAAU;
+            axxpd_run();          /* keep the PD contract serviced while blocked */
             Buttons_Update();
             Buzzer_Update();
             if (Buttons_GetEvent() != 0) break;
@@ -2223,10 +2230,15 @@ static bool try_shortcut(char* line) {
 
     // i2cscan - scan I2C3 bus for responding devices
     if (match1(cmd, "I2CSCAN")) {
+        /* [FIX 2026-10-31, Critical] ~1.3 s blocking scan on the shared I2C3 bus —
+         * refuse with output live so PD keep-alive isn't starved. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         extern I2C_HandleTypeDef hi2c3;
         out("Scanning I2C3 bus...\r\n");
         int found = 0;
         for (uint8_t addr = 1; addr < 127; addr++) {
+            IWDG->KR = 0xAAAAU;
+            axxpd_run();          /* keep PD serviced during the scan */
             if (HAL_I2C_IsDeviceReady(&hi2c3, addr << 1, 1, 10) == HAL_OK) {
                 char b[32];
                 snprintf(b, sizeof(b), "  0x%02X ACK\r\n", addr);
@@ -2335,9 +2347,12 @@ static bool try_shortcut(char* line) {
 
     // btntest — read raw button GPIO state
     if (match(cmd, "BTNT", "BTNTEST")) {
+        /* [FIX 2026-10-31, Critical] 5 s blocking read — refuse with output live. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         char b[80];
         out("Reading buttons for 5 seconds... press buttons now\r\n");
         for (int i = 0; i < 50; i++) {
+            axxpd_run();          /* keep PD serviced during the 5 s read */
             uint8_t dec = HAL_GPIO_ReadPin(BUTTON_DECREASE_GPIO_Port, BUTTON_DECREASE_Pin) == GPIO_PIN_SET;
             uint8_t inc = HAL_GPIO_ReadPin(BUTTON_INCREASE_GPIO_Port, BUTTON_INCREASE_Pin) == GPIO_PIN_SET;
             uint8_t sel = HAL_GPIO_ReadPin(BUTTON_SELECT_GPIO_Port, BUTTON_SELECT_Pin) == GPIO_PIN_SET;

@@ -759,8 +759,13 @@ int main(void)
        * from Output_Enable_Guarded() (code 3) as success and force-set
        * g_output_enabled. SHDN was never raised in that case; this re-syncs
        * the flag, keeps the bleed engaged and the fault latched. */
-      if (g_hw_fault && g_output_enabled) {
-          Output_Disable();
+      if (g_hw_fault) {
+          /* [FIX 2026-10-31, Critical] a latched fault aborts any pending OCP
+           * retry re-arm. Covers the case where a fault latches while the output
+           * is already OFF mid-retry-gap (so Output_Disable isn't called): clears
+           * pending here so a later fault-clear can't spontaneously re-energize. */
+          ocp_retry_pending = 0;
+          if (g_output_enabled) Output_Disable();
       }
 
       /* Tool state machine (selftest) — needs fast ticking */
@@ -1301,13 +1306,31 @@ int main(void)
            * still 0), dropping a fresh trip instead of deferring it to the
            * post-suppression poll. */
           __disable_irq();
-          g_fault_suppress_until = now + OCP_RETRY_SUPPRESS_MS;
+          /* [FIX 2026-10-31] Use a FRESH tick, not the loop-top `now`: a UI frame
+           * + the I2C latch-clear/VOUT read above can burn ~100 ms, which would
+           * otherwise expire this suppression window before SHDN even rises and
+           * let the re-enable inrush trip unsuppressed. */
+          g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
           ocp_retry_pending = 0;
           ocp_retry_count++;
           HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
           g_output_enabled = 1;
           __enable_irq();
           if (Settings_GetTimerSeconds() > 0) Timer_Start();
+      }
+
+      /* [FIX 2026-10-31] Decay the OCP retry counter after the output survives
+       * OCP_RETRY_RESET_MS past the last trip. Without this, ocp_retry_count only
+       * resets inside ocp_handle_trip (on the NEXT trip), so a single inrush retry
+       * leaves count>0 for the whole session and the FAULT_VOUT_LOST watchdog
+       * (gated on ocp_retry_count==0) stays disarmed exactly when it's wanted. */
+      if (g_output_enabled && !g_hw_fault && !ocp_retry_pending &&
+          ocp_retry_count > 0 &&
+          (int32_t)(now - ocp_retry_tick) > (int32_t)OCP_RETRY_RESET_MS) {
+          ocp_retry_count = 0;
+          g_ocp_allow_extra = 0;
+          g_ocp_retry_vout_prev = -1.0f;
+          g_ocp_noprogress = 0;
       }
 
       /* Post-suppression fault pin poll — EXTI is edge-triggered, so if
@@ -2345,6 +2368,14 @@ void Output_Disable_ISR(void) {
     /* Enable bleed resistor to discharge output caps */
     HAL_GPIO_WritePin(BLEED_CTRL_GPIO_Port, BLEED_CTRL_Pin, GPIO_PIN_SET);
     g_output_enabled = 0;
+    /* [FIX 2026-10-31, Critical] abort any in-flight OCP retry so a disable
+     * landing in the ~30 ms retry gap can't leave ocp_retry_pending set and
+     * silently re-energize the output on the next main-loop re-arm pass. */
+    ocp_retry_pending = 0;
+    ocp_retry_count   = 0;
+    g_ocp_allow_extra = 0;
+    g_ocp_retry_vout_prev = -1.0f;
+    g_ocp_noprogress  = 0;
     BKP_OUTPUT_ON_REG = 0U;  /* [FIX 2026-08-01] clear output-on breadcrumb */
     Timer_Stop();
     g_save_on_disable = 1;
@@ -2365,6 +2396,12 @@ void Output_Disable(void) {
     /* Enable bleed resistor to discharge output caps */
     HAL_GPIO_WritePin(BLEED_CTRL_GPIO_Port, BLEED_CTRL_Pin, GPIO_PIN_SET);
     g_output_enabled = 0;
+    /* [FIX 2026-10-31, Critical] abort any in-flight OCP retry (see Output_Disable_ISR). */
+    ocp_retry_pending = 0;
+    ocp_retry_count   = 0;
+    g_ocp_allow_extra = 0;
+    g_ocp_retry_vout_prev = -1.0f;
+    g_ocp_noprogress  = 0;
     BKP_OUTPUT_ON_REG = 0U;  /* [FIX 2026-08-01] clear output-on breadcrumb */
     Timer_Stop();
     /* Save last voltage/current for remember-boot feature */

@@ -32,11 +32,15 @@
 #define AXXPD_SHUNT_OHMS 0.0035f
 #endif
 
-/* INA228 current-LSB full-scale. 10 A covers the 13.2 A INA310 trip region
- * minus headroom for telemetry of surge events (readings do not clip at this
- * value; it only sizes the LSB). */
+/* INA228 current-LSB full-scale = the point where the 20-bit CURRENT register
+ * saturates. MUST sit ABOVE the ~13.2 A INA310 fast-trip region: at 10 A the
+ * register overflowed (MATHOF) and wrapped NEGATIVE in the 10-13 A band, which
+ * the driver then clamps to 0 A — a 12 A overload read as ~0 A, blinding the sw
+ * OPP check and the FAULT_VOUT_LOST dead-open classifier (I<0.1 A). 16 A gives
+ * LSB = 16/2^19 = 30.5 uA and SHUNT_CAL = 13107.2e6 x 30.5e-6 x 0.0035 ~= 1399
+ * (15-bit-safe); resolution stays ample. (Audit 2026-10-31.) */
 #ifndef AXXPD_IMAX_A
-#define AXXPD_IMAX_A 10.0f
+#define AXXPD_IMAX_A 16.0f
 #endif
 
 #endif /* BOARD_CONFIG_H */
