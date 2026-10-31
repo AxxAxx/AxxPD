@@ -1745,11 +1745,13 @@ static void MX_ADC3_Init(void)
     awd.ITMode         = ENABLE;
     awd.HighThreshold  = 0x0FFFU;   /* no upper limit */
     awd.LowThreshold   = 0x0000U;   /* disarmed until the main loop arms it */
-    HAL_ADC_AnalogWDGConfig(&hadc3, &awd);
-    HAL_ADCEx_Calibration_Start(&hadc3, ADC_SINGLE_ENDED);
-    HAL_NVIC_SetPriority(ADC3_IRQn, 1, 0);   /* same tier as the fault EXTIs */
-    HAL_NVIC_EnableIRQ(ADC3_IRQn);
-    HAL_ADC_Start(&hadc3);          /* plain Start: AWD IT only, no EOC flood */
+    (void)awd;
+    /* [DISABLED 2026-10-31] Firmware VBUS-sag cut ABANDONED. Cutting the FETs
+     * during a PD voltage transition makes the charger hard-reset -> VBUS collapse
+     * -> BOR: it caused a 20 V-select reboot (confirmed g_reset_cause=BOR) and never
+     * fixed the 9 V/1 Ω brownout. The brownout is a hardware race the firmware cannot
+     * win; it moves to a rev-1.5 LM5166-VIN hold-up cap. ADC3 is left un-started so
+     * the analog-watchdog can never fire. (Config above kept only as reference.) */
   }
   /* USER CODE END ADC3_Init 2 */
 
