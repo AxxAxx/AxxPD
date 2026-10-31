@@ -1540,6 +1540,8 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
                     detail = "OCP (fast trip)";
                 else if (g_fault_source == FAULT_VOUT_LOST)
                     detail = "Output lost";
+                else if (g_fault_source == FAULT_VBUS_SAG)
+                    detail = "Input sag (overload)";
                 else if (g_fault_source == FAULT_LM5166_PGOOD)
                     detail = "PGOOD (LM5166)";
                 else if (g_fault_source == FAULT_TPD4S480)

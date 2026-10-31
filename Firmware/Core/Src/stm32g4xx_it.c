@@ -333,6 +333,16 @@ void COMP1_2_3_IRQHandler(void)
 }
 
 /**
+  * @brief ADC3 interrupt — fast VBUS_IN brown-out analog-watchdog (AWD1).
+  *        [FIX 2026-10-31] HAL dispatches to HAL_ADC_LevelOutOfWindowCallback.
+  */
+void ADC3_IRQHandler(void)
+{
+  extern ADC_HandleTypeDef hadc3;
+  HAL_ADC_IRQHandler(&hadc3);
+}
+
+/**
   * @brief This function handles USB low priority interrupt remap.
   */
 void USB_LP_IRQHandler(void)

@@ -105,6 +105,7 @@ extern volatile float g_peak_power_w;
 /* 12 = FAULT_INA_SENSOR (defined in main.c) */
 #define FAULT_INA310          13   /* INA310 fast-trip overcurrent (hardware rev 1.4) */
 #define FAULT_VOUT_LOST       14   /* output collapsed while ON — a tier cut it but its alert was missed (defense-in-depth) */
+#define FAULT_VBUS_SAG        15   /* input VBUS sagged below ~60% of contract (charger overload/CC-fold) — FETs cut fast to prevent MCU brownout */
 
 #define FAULT_LOG_SIZE  8
 
