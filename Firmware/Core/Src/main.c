@@ -1347,30 +1347,45 @@ int main(void)
       }
 
       /* [FIX 2026-10-31] Keep the fast VBUS_IN brown-out watchdog (ADC3 AWD1)
-       * armed with a contract-relative LOW threshold. Trip point = 60% of the
-       * contract on the V_SENSE/PB1 divider — far above the ~3 V LM5166 dropout,
-       * so the ISR cuts the FETs with large margin on a 9/20/28/48 V fold while a
-       * healthy full load (which holds VBUS up) never reaches it. Armed only with
-       * output ON on a FIXED contract (PPS/AVS ride down to their CC knee); any
-       * other state writes LT1=0 to disarm. A 12-bit threshold with ADC range 3.3 V
-       * and divider OVP_DIVIDER_RATIO (= 2.2/102.2). */
+       * armed with a contract-relative LOW threshold = 60% of contract on the
+       * V_SENSE/PB1 divider — far above the ~3 V LM5166 dropout, so the ISR cuts
+       * the FETs with large margin on a 9/20/28/48 V fold while a healthy full
+       * load (which holds VBUS up) never reaches it.
+       *
+       * ARM ONLY WHEN THE RAIL IS ACTUALLY UP [regression fix 2026-10-31]:
+       * require the MEASURED output (VOUT) to already be >=85% of the contract.
+       * Arming off the contract voltage ALONE false-fired during a voltage
+       * UP-step — the contract jumps to e.g. 20 V while VBUS is still ramping at
+       * 9 V (below the 60% = 12 V trip) — which either cut mid-EPR-transition
+       * (charger hard-reset -> reboot) or one-shot-disarmed the watchdog so a
+       * later real overload went uncaught. During any ramp VOUT<85% -> disarmed;
+       * once settled -> armed; a real overload sag then fires in ~us. FIXED
+       * contracts only (PPS/AVS ride down to their CC knee). Re-arm keys off
+       * g_vbus_sag_armed (which the ISR clears on a one-shot) so a cleared
+       * watchdog can't stay silently off. */
       {
-          static uint16_t vsag_last_lt = 0xFFFFU;
+          static uint16_t vsag_last_lt = 0U;
           uint16_t lt = 0U;   /* 0 = disarmed */
           float nv = axxpd_get_negotiated_v();
           if (g_output_enabled && !g_hw_fault &&
-              !axxpd_is_pps_active() && !axxpd_is_avs_active() && nv > 4.0f) {
+              !axxpd_is_pps_active() && !axxpd_is_avs_active() && nv > 4.0f &&
+              g_ina_valid && g_ina_reading.voltage_v >= (nv * 0.85f)) {
               float v_pin  = nv * 0.60f * OVP_DIVIDER_RATIO;   /* volts at PB1 */
               float counts = (v_pin / 3.3f) * 4095.0f;
               if (counts < 1.0f)    counts = 1.0f;
               if (counts > 4094.0f) counts = 4094.0f;
               lt = (uint16_t)counts;
           }
-          if (lt != vsag_last_lt) {
+          if (lt == 0U) {
+              if (g_vbus_sag_armed) {
+                  MODIFY_REG(ADC3->TR1, ADC_TR1_LT1, 0U);
+                  g_vbus_sag_armed = 0U;
+              }
+          } else if (!g_vbus_sag_armed || lt != vsag_last_lt) {
               __HAL_ADC_CLEAR_FLAG(&hadc3, ADC_FLAG_AWD1);  /* drop a stale assert before (re)arming */
               MODIFY_REG(ADC3->TR1, ADC_TR1_LT1, lt);
-              g_vbus_sag_armed = (lt != 0U) ? 1U : 0U;
               vsag_last_lt = lt;
+              g_vbus_sag_armed = 1U;
           }
       }
 
