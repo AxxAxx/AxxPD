@@ -172,7 +172,8 @@ static int bl_meta_dirty(void)
     return (m[0] != 0xFFFFFFFFUL) || (m[1] != 0xFFFFFFFFUL);
 }
 
-static int bl_meta_erase(void)
+/* Non-static so the NMI handler (bl_it.c) can self-heal a torn meta page. */
+int bl_meta_erase(void)
 {
     FLASH_EraseInitTypeDef er = {0};
     uint32_t bad_page = 0;
