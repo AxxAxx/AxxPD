@@ -93,12 +93,6 @@ volatile uint8_t  g_usb_initialized = 0;
 static volatile uint8_t  ocp_retry_count   = 0;    /* retries attempted so far */
 static volatile uint32_t ocp_retry_tick    = 0;    /* tick when last OCP trip occurred */
 static volatile uint8_t  ocp_retry_pending = 0;    /* 1 = waiting to re-enable output */
-
-/* [FIX 2026-10-31] Fast VBUS_IN brown-out watchdog (ADC3 analog-watchdog on the
- * V_SENSE/PB1 charger-rail divider). 1 = AWD1 armed with a contract-relative low
- * threshold; its ISR cuts the FETs in ~us to unload the charger before the 3.3 V
- * rail browns out. Armed/updated by the main loop, one-shot-disarmed in the ISR. */
-static volatile uint8_t  g_vbus_sag_armed = 0;
 /* Retuned 2026-10-09 (was DELAY 200 / SUPPRESS 500, enable window 1000): a
  * hardware-latched LTC4368 FLT inside a suppression window is only DISCOVERED
  * when the window closes, so long windows delayed each retry until the load
@@ -1346,49 +1340,6 @@ int main(void)
           g_ocp_noprogress = 0;
       }
 
-      /* [FIX 2026-10-31] Keep the fast VBUS_IN brown-out watchdog (ADC3 AWD1)
-       * armed with a contract-relative LOW threshold = 60% of contract on the
-       * V_SENSE/PB1 divider — far above the ~3 V LM5166 dropout, so the ISR cuts
-       * the FETs with large margin on a 9/20/28/48 V fold while a healthy full
-       * load (which holds VBUS up) never reaches it.
-       *
-       * ARM ONLY WHEN THE RAIL IS ACTUALLY UP [regression fix 2026-10-31]:
-       * require the MEASURED output (VOUT) to already be >=85% of the contract.
-       * Arming off the contract voltage ALONE false-fired during a voltage
-       * UP-step — the contract jumps to e.g. 20 V while VBUS is still ramping at
-       * 9 V (below the 60% = 12 V trip) — which either cut mid-EPR-transition
-       * (charger hard-reset -> reboot) or one-shot-disarmed the watchdog so a
-       * later real overload went uncaught. During any ramp VOUT<85% -> disarmed;
-       * once settled -> armed; a real overload sag then fires in ~us. FIXED
-       * contracts only (PPS/AVS ride down to their CC knee). Re-arm keys off
-       * g_vbus_sag_armed (which the ISR clears on a one-shot) so a cleared
-       * watchdog can't stay silently off. */
-      {
-          static uint16_t vsag_last_lt = 0U;
-          uint16_t lt = 0U;   /* 0 = disarmed */
-          float nv = axxpd_get_negotiated_v();
-          if (g_output_enabled && !g_hw_fault &&
-              !axxpd_is_pps_active() && !axxpd_is_avs_active() && nv > 4.0f &&
-              g_ina_valid && g_ina_reading.voltage_v >= (nv * 0.85f)) {
-              float v_pin  = nv * 0.60f * OVP_DIVIDER_RATIO;   /* volts at PB1 */
-              float counts = (v_pin / 3.3f) * 4095.0f;
-              if (counts < 1.0f)    counts = 1.0f;
-              if (counts > 4094.0f) counts = 4094.0f;
-              lt = (uint16_t)counts;
-          }
-          if (lt == 0U) {
-              if (g_vbus_sag_armed) {
-                  MODIFY_REG(ADC3->TR1, ADC_TR1_LT1, 0U);
-                  g_vbus_sag_armed = 0U;
-              }
-          } else if (!g_vbus_sag_armed || lt != vsag_last_lt) {
-              __HAL_ADC_CLEAR_FLAG(&hadc3, ADC_FLAG_AWD1);  /* drop a stale assert before (re)arming */
-              MODIFY_REG(ADC3->TR1, ADC_TR1_LT1, lt);
-              vsag_last_lt = lt;
-              g_vbus_sag_armed = 1U;
-          }
-      }
-
       /* Post-suppression fault pin poll — EXTI is edge-triggered, so if
        * LTC4368_FLT, INA228_ALERT or COMP1 OVP was already asserted when
        * the suppression window expired, no new interrupt fires.  Poll in
@@ -1704,7 +1655,7 @@ static void MX_ADC3_Init(void)
   hadc3.Init.ScanConvMode = ADC_SCAN_DISABLE;
   hadc3.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   hadc3.Init.LowPowerAutoWait = DISABLE;
-  hadc3.Init.ContinuousConvMode = ENABLE;   /* [FIX 2026-10-31] free-run for the VBUS_IN brown-out AWD */
+  hadc3.Init.ContinuousConvMode = DISABLE;
   hadc3.Init.NbrOfConversion = 1;
   hadc3.Init.DiscontinuousConvMode = DISABLE;
   hadc3.Init.ExternalTrigConv = ADC_SOFTWARE_START;
@@ -1730,29 +1681,11 @@ static void MX_ADC3_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN ADC3_Init 2 */
-  /* [FIX 2026-10-31] Repurpose ADC3 as the fast VBUS_IN brown-out watchdog.
-   * V_SENSE (PB1 = ADC3_IN1) is the charger-side rail divider (OVP_DIVIDER_RATIO).
-   * Analog-watchdog 1 fires an interrupt within ~a conversion (~us) when the rail
-   * sags below a contract-relative LOW threshold; the ISR cuts the FETs to unload
-   * the charger before the 3.3 V rail browns out. LowThreshold starts at 0
-   * (disarmed) — the main loop sets it per contract via g_vbus_sag_armed. Only the
-   * AWD interrupt is enabled (not EOC), so free-running conversions don't flood. */
-  {
-    ADC_AnalogWDGConfTypeDef awd = {0};
-    awd.WatchdogNumber = ADC_ANALOGWATCHDOG_1;
-    awd.WatchdogMode   = ADC_ANALOGWATCHDOG_SINGLE_REG;
-    awd.Channel        = ADC_CHANNEL_1;
-    awd.ITMode         = ENABLE;
-    awd.HighThreshold  = 0x0FFFU;   /* no upper limit */
-    awd.LowThreshold   = 0x0000U;   /* disarmed until the main loop arms it */
-    (void)awd;
-    /* [DISABLED 2026-10-31] Firmware VBUS-sag cut ABANDONED. Cutting the FETs
-     * during a PD voltage transition makes the charger hard-reset -> VBUS collapse
-     * -> BOR: it caused a 20 V-select reboot (confirmed g_reset_cause=BOR) and never
-     * fixed the 9 V/1 Ω brownout. The brownout is a hardware race the firmware cannot
-     * win; it moves to a rev-1.5 LM5166-VIN hold-up cap. ADC3 is left un-started so
-     * the analog-watchdog can never fire. (Config above kept only as reference.) */
-  }
+  /* ADC3 left idle (single-shot, not started). The firmware VBUS-sag analog-watchdog
+   * that briefly lived here was removed 2026-10-31: the LTC4368 breaker already cuts
+   * this overload first (proven on bench — fault latched as FAULT_LTC4368, the AWD
+   * never fired) and the watchdog cut mid-PD-transition caused a 20 V-select brownout.
+   * The brownout is a power-hold-up problem, handled in hardware (see rev-1.5 ECO). */
   /* USER CODE END ADC3_Init 2 */
 
 }
@@ -2519,32 +2452,6 @@ void HAL_COMP_TriggerCallback(COMP_HandleTypeDef *hcomp) {
                           (uint16_t)(g_ina_reading.current_a * 1000.0f));
         }
     }
-}
-
-/* [FIX 2026-10-31] ADC3 analog-watchdog callback = fast VBUS_IN brown-out cut.
- * Fires (~us) when the charger-rail divider on PB1 drops below the contract-
- * relative LOW threshold the main loop armed. Cutting the FETs here unloads the
- * charger so VBUS_IN (and the LM5166/MCU rail) recover before BOR — converting a
- * silent reboot into a clean FAULT_VBUS_SAG. One-shot: disarm AWD1 (LT1=0) so the
- * still-low rail doesn't re-fire us continuously; the main loop re-arms once the
- * output is re-enabled on a healthy contract. Gated by the suppression window so a
- * legit soft-start/PDO-step dip can't trip it. */
-void HAL_ADC_LevelOutOfWindowCallback(ADC_HandleTypeDef *hadc) {
-    if (hadc->Instance != ADC3) return;
-    if (g_vbus_sag_armed && g_output_enabled && !g_hw_fault &&
-        (int32_t)(g_fault_suppress_until - HAL_GetTick()) <= 0) {
-        g_hw_fault = 1;
-        g_fault_source = FAULT_VBUS_SAG;
-        Output_Disable_ISR();
-        g_fault_pending_beep = 1;
-        FaultLog_Push(FAULT_VBUS_SAG,
-                      (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                      (uint16_t)(g_ina_reading.current_a * 1000.0f));
-    }
-    /* Disarm regardless: stop a sustained low rail from re-entering this ISR. */
-    MODIFY_REG(ADC3->TR1, ADC_TR1_LT1, 0U);
-    g_vbus_sag_armed = 0;
-    __HAL_ADC_CLEAR_FLAG(hadc, ADC_FLAG_AWD1);
 }
 
 /* Common OCP-trip handling for the LTC4368 and INA228 alert paths: soft-start
