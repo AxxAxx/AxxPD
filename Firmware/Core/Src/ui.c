@@ -169,7 +169,13 @@ static int fmt_v4sig(char *buf, size_t sz, float val, const char *unit, const ch
 static void ui_draw_scrollbar(uint8_t total, uint8_t visible,
                                uint8_t scroll, uint16_t y0, uint16_t h)
 {
-    LCD_Fill(SBAR_X, y0, SCREEN_W - 1, y0 + h - 1, SBAR_TRACK);
+    /* [FIX 2026-10-31] Paint each pixel exactly ONCE per call — track above the
+     * thumb, thumb, track below — never grey-then-yellow over the same region.
+     * The list draws (PDO/settings/presets) run every UI_Update and this call is
+     * not change-gated, so the old "fill whole track grey, then thumb yellow"
+     * flipped the thumb pixels grey<->yellow every frame = visible flicker. With
+     * one color per pixel, redrawing every frame rewrites identical values and
+     * produces no flicker, regardless of how often it's called. */
     if (total <= visible) {
         LCD_Fill(SBAR_X, y0, SCREEN_W - 1, y0 + h - 1, SBAR_THUMB);
         return;
@@ -178,7 +184,13 @@ static void ui_draw_scrollbar(uint8_t total, uint8_t visible,
     if (thumb_h < 4U) thumb_h = 4U;
     uint16_t max_scroll = (uint16_t)(total - visible);
     uint16_t thumb_y = y0 + (uint16_t)((uint32_t)(h - thumb_h) * scroll / max_scroll);
-    LCD_Fill(SBAR_X, thumb_y, SCREEN_W - 1, thumb_y + thumb_h - 1, SBAR_THUMB);
+    uint16_t thumb_end = thumb_y + thumb_h - 1U;   /* last thumb row  */
+    uint16_t track_end = y0 + h - 1U;              /* last track row  */
+    if (thumb_y > y0)                              /* grey above thumb */
+        LCD_Fill(SBAR_X, y0, SCREEN_W - 1, thumb_y - 1U, SBAR_TRACK);
+    LCD_Fill(SBAR_X, thumb_y, SCREEN_W - 1, thumb_end, SBAR_THUMB);  /* thumb */
+    if (thumb_end < track_end)                     /* grey below thumb */
+        LCD_Fill(SBAR_X, thumb_end + 1U, SCREEN_W - 1, track_end, SBAR_TRACK);
 }
 
 /* Defined in main.c */
