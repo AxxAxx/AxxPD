@@ -586,7 +586,8 @@ int main(void)
    * LTC4368 breaker from 7.35 A to 14.7 A so converter-input loads whose
    * start-up surge peaks ~8 A (EX-6007PoE at 20 V) can start. INA228 cal must
    * match the physical shunt — do NOT flash this on a stock 6.8 mΩ board
-   * (currents would read 2x). Imax raised 6->10 A for the surge readings.
+   * (currents would read 2x). Imax raised to 16 A (board_config.h) so the CURRENT
+   * register doesn't overflow in the 10-13 A INA310 region (audit 2026-10-31).
    * Value comes from board_config.h — the single source of truth (also used by
    * the cli.cpp diag re-init). */
   INA228_Init(&g_ina, &hi2c3, AXXPD_SHUNT_OHMS, AXXPD_IMAX_A);
@@ -1027,7 +1028,7 @@ int main(void)
                    * (VOUT <25% AND ~no current) latches fast; a collapse still carrying
                    * current (surge/overload that may recover) waits the longer dwell. */
                   if (ocp_retry_count == 0U && !ocp_retry_pending &&
-                      !axxpd_is_pps_active() && nv > 4.0f &&
+                      !axxpd_is_pps_active() && !axxpd_is_avs_active() && nv > 4.0f &&
                       g_ina_reading.voltage_v < (nv * 0.40f)) {
                       uint8_t dead_open = (g_ina_reading.voltage_v < (nv * 0.25f)) &&
                                           (g_ina_reading.current_a < VOUT_OPEN_A);
@@ -1311,18 +1312,24 @@ int main(void)
            * observe an inconsistent mix (output driven but g_output_enabled
            * still 0), dropping a fresh trip instead of deferring it to the
            * post-suppression poll. */
+          uint8_t rearmed = 0;
           __disable_irq();
-          /* [FIX 2026-10-31] Use a FRESH tick, not the loop-top `now`: a UI frame
-           * + the I2C latch-clear/VOUT read above can burn ~100 ms, which would
-           * otherwise expire this suppression window before SHDN even rises and
-           * let the re-enable inrush trip unsuppressed. */
-          g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
-          ocp_retry_pending = 0;
-          ocp_retry_count++;
-          HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
-          g_output_enabled = 1;
+          /* [FIX 2026-10-31] Re-validate under IRQ mask before energizing. The slow
+           * I2C latch-clear / VOUT read above can burn ~100 ms, during which a user
+           * OFF (Output_Disable clears ocp_retry_pending) or a fault latch
+           * (g_hw_fault) may have occurred — don't re-enable into either. Also use a
+           * FRESH tick for the suppression window (the loop-top `now` may be stale
+           * enough to expire it before SHDN rises, letting the inrush trip). */
+          if (ocp_retry_pending && !g_hw_fault) {
+              g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
+              ocp_retry_pending = 0;
+              ocp_retry_count++;
+              HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
+              g_output_enabled = 1;
+              rearmed = 1;
+          }
           __enable_irq();
-          if (Settings_GetTimerSeconds() > 0) Timer_Start();
+          if (rearmed && Settings_GetTimerSeconds() > 0) Timer_Start();
       }
 
       /* [FIX 2026-10-31] Decay the OCP retry counter after the output survives
@@ -1351,7 +1358,8 @@ int main(void)
           static uint16_t vsag_last_lt = 0xFFFFU;
           uint16_t lt = 0U;   /* 0 = disarmed */
           float nv = axxpd_get_negotiated_v();
-          if (g_output_enabled && !g_hw_fault && !axxpd_is_pps_active() && nv > 4.0f) {
+          if (g_output_enabled && !g_hw_fault &&
+              !axxpd_is_pps_active() && !axxpd_is_avs_active() && nv > 4.0f) {
               float v_pin  = nv * 0.60f * OVP_DIVIDER_RATIO;   /* volts at PB1 */
               float counts = (v_pin / 3.3f) * 4095.0f;
               if (counts < 1.0f)    counts = 1.0f;

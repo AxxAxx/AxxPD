@@ -31,6 +31,7 @@ float    axxpd_get_negotiated_v(void);
 float    axxpd_get_negotiated_a(void);
 uint8_t  axxpd_get_active_pdo_index(void);  /* 1-based, 0 = no contract */
 uint8_t  axxpd_is_pps_active(void);
+uint8_t  axxpd_is_avs_active(void);  /* EPR_AVS or SPR_AVS contract active */
 uint8_t  axxpd_is_epr_active(void);
 uint8_t  axxpd_is_src_epr_capable(void);
 

@@ -333,6 +333,25 @@ extern "C" uint8_t axxpd_is_pps_active(void) {
     return s_pe->is_in_pps_contract() ? 1u : 0u;
 }
 
+/* [FIX 2026-10-31] True when the active contract is an AVS APDO (EPR_AVS or
+ * SPR_AVS). AVS is a variable-voltage, CC-capable mode like PPS — the source may
+ * legitimately droop voltage under load — so the sag/collapse watchdogs must
+ * exclude it (is_in_pps_contract() only covers SPR_PPS, not AVS). 48 V EPR often
+ * negotiates as AVS, so this gap was a real false-trip risk. */
+extern "C" uint8_t axxpd_is_avs_active(void) {
+    if (!s_port_ptr) return 0;
+    uint32_t rdo = s_port_ptr->rdo_contracted;
+    if (rdo == 0) return 0;
+    pd::RDO_ANY rdo_any{rdo};
+    uint8_t pos = rdo_any.obj_position;  // 1-based
+    if (pos == 0 || pos > s_port_ptr->source_caps.size()) return 0;
+    uint32_t pdo = s_port_ptr->source_caps[pos - 1];
+    if (static_cast<uint8_t>((pdo >> 30) & 0x3) != pd::PDO_TYPE::AUGMENTED) return 0;
+    uint8_t subtype = static_cast<uint8_t>((pdo >> 28) & 0x3);
+    return (subtype == pd::PDO_AUGMENTED_SUBTYPE::EPR_AVS ||
+            subtype == pd::PDO_AUGMENTED_SUBTYPE::SPR_AVS) ? 1u : 0u;
+}
+
 extern "C" uint8_t axxpd_is_epr_active(void) {
     if (!s_pe) return 0;
     return s_pe->is_in_epr_mode() ? 1u : 0u;
