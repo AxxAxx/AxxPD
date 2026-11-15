@@ -64,6 +64,14 @@ void OVP_SetThreshold(uint32_t vbus_max_mv);
 #define PD_TARGET_MV_MAX  48000U   // EPR ceiling
 #define PD_TARGET_MA_MAX  6000U
 
+// [FIX 2026-11-15] Every CLI/SCPI power request ends the boot-PDO verify/retry
+// first (Boot_PdoRequestCancel), so the retry can never override a newer remote
+// choice; then the shared transition preamble (bounded suppression, redundancy).
+static void cli_transition(uint32_t mv, uint8_t pos, uint32_t ms) {
+    Boot_PdoRequestCancel();
+    axxpd_prepare_transition(mv, pos, ms);
+}
+
 // Helper: convert Celsius to display temperature respecting the settings toggle
 static inline float temp_display(float celsius) {
     if (Settings_GetTempFahrenheit())
@@ -626,7 +634,7 @@ static void apply_source_target() {
     /* [FIX 2026-11-15] bounded suppression (skipped if redundant) + restore the
      * user OCP. :SOUR:VOLT / set never armed a transition window before, unlike
      * the UI path; both now share axxpd_prepare_transition(). */
-    axxpd_prepare_transition(target_mv, 0, 1000U);
+    cli_transition(target_mv, 0, 1000U);
     /* Park the user's voltage selection for "Restore last V/I"; committed by
      * cli_poll() once the setpoint stops changing (see last_save_flush). */
     if (target_mv >= 3300U) {
@@ -1782,7 +1790,7 @@ static void do_pd_mode(const char* arg, bool query) {
         // longer does — see cli_poll — so a later setpdo/set target survives.)
         target_mv = 5000; target_ma = 0;
         source_mode = SourceMode::AUTO;
-        axxpd_prepare_transition(target_mv, 0, 1000U);
+        cli_transition(target_mv, 0, 1000U);
         s_dpm->trigger_any(target_mv, target_ma);
         cli_request_epr_entry();
     } else if (match1(tmp, "SPR")) {
@@ -1871,7 +1879,7 @@ static void do_pd_pdo_list_all() {
     target_mv = 5000;
     target_ma = 0;
     source_mode = SourceMode::AUTO;
-    axxpd_prepare_transition(target_mv, 0, 1000U);
+    cli_transition(target_mv, 0, 1000U);
     s_dpm->trigger_any(target_mv, target_ma);
     cli_request_epr_entry();   // capability checked above
     pending_list_all = true;
@@ -2689,7 +2697,7 @@ static bool try_shortcut(char* line) {
             target_ma = 0;
             if (nt >= 3) { uint32_t a; if (parse_numeric_unit(tok[2], 'A', &a) && a <= PD_TARGET_MA_MAX) target_ma = a; }
             // source_mode left at whatever the user picked; AUTO by default.
-            axxpd_prepare_transition(target_mv, 0, 2000U);   // EPR entry + jump
+            cli_transition(target_mv, 0, 2000U);   // EPR entry + jump
             s_dpm->trigger_any(target_mv, target_ma);  // pre-arm for after entry
             // [FIX 2026-11-15] the EPR retry now keeps this target (was reset to 5 V)
             cli_request_epr_entry();
@@ -2767,7 +2775,7 @@ static bool try_shortcut(char* line) {
             }
             // Arm trigger first (this also sets NEW_POWER_LEVEL - harmless;
             // the EPR_MODE_ENTRY request is processed first in SNK_Ready).
-            axxpd_prepare_transition(0, static_cast<uint8_t>(n), 2000U);
+            cli_transition(0, static_cast<uint8_t>(n), 2000U);
             s_dpm->trigger_by_position(static_cast<uint8_t>(n));
             if (!s_pe->is_in_epr_mode()) {
                 cli_request_epr_entry();   // capability checked above
@@ -2792,7 +2800,7 @@ static bool try_shortcut(char* line) {
         /* Suppress fault detection during VBUS transition (inrush trips LTC4368).
          * [FIX 2026-11-15] bounded, skipped when already on PDO n; also ends a
          * PPS CC OCP override (restores the user OCP). */
-        axxpd_prepare_transition(0, static_cast<uint8_t>(n), 2000U);
+        cli_transition(0, static_cast<uint8_t>(n), 2000U);
         s_dpm->trigger_by_position(static_cast<uint8_t>(n));
         char b[56]; snprintf(b, sizeof(b), "Requesting Fixed PDO %u\r\n", (unsigned)n);
         out(b);
@@ -2833,7 +2841,7 @@ static bool try_shortcut(char* line) {
                 return true;
             }
             target_mv = mv; target_ma = ma; source_mode = SourceMode::PPS;
-            axxpd_prepare_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
+            cli_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
             s_dpm->trigger_variant(pd::PDO_VARIANT::APDO_PPS, mv, ma);
             // If user specified a CC current limit, set INA228 OCP to enforce
             // it locally in case the charger doesn't honour the operating
@@ -2897,7 +2905,7 @@ static bool try_shortcut(char* line) {
             if (!have_avs) { best_min = vmin; best_max = vmax; have_avs = true; }
             if (mv >= vmin && mv <= vmax) {
                 target_mv = mv; target_ma = 0; source_mode = SourceMode::AVS;
-                axxpd_prepare_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
+                cli_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
                 s_dpm->trigger_variant(variant, mv, 0);
                 char b[64];
                 snprintf(b, sizeof(b), "Requesting %s AVS %u mV\r\n",
