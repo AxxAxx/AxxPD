@@ -37,6 +37,7 @@
 #include "splash_logo.h"
 #include "stm32g4xx_ll_ucpd.h"
 #include "usbd_cdc_if.h"
+#include <stdio.h>
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -266,6 +267,30 @@ static volatile uint32_t g_ina_recover_count = 0;  /* total bus recoveries (diag
 #define INA_FAIL_LATCH_N          5U
 static uint8_t g_ina_recover_fail_cycles = 0;  /* recoveries with no good read between */
 
+/* [FIX 2026-11-15] I5 — INA228 configuration health. g_ina_cfg_ok = 0 while
+ * the chip config (SHUNT_CAL, ADC_CONFIG, SOVL) is not known-good:
+ * boot init failed, or the ~1 s read-back found a mismatch (chip reset by a
+ * VBUS/ESD event — the bus recovery only resets the MCU side). Each mismatch
+ * re-writes the full config incl. the currently armed OCP limit (the driver
+ * remembers the last INA228_SetAlertOverCurrent value — user OCP or the CLI
+ * PPS CC limit) without a soft reset, so the accumulators survive. */
+volatile uint8_t  g_ina_cfg_ok = 0U;
+volatile uint32_t g_ina_cfg_restores = 0U;   /* diag: config re-writes after a mismatch */
+#define INA_CFG_CHECK_MS   1000U
+/* [FIX 2026-11-15] INA228 read split: V+I every INA228_SAMPLE_PERIOD_MS,
+ * energy/charge/die-temp every INA228_SLOW_PERIOD_MS. */
+#define INA228_SLOW_PERIOD_MS  100U
+static uint32_t last_ina_slow_ms = 0U;
+
+/* [FIX 2026-11-15] M4 — software-OVP / VOUT_LOST dwell trackers at file scope
+ * so Output_Enable() starts every output session from a clean state (as
+ * function statics they persisted across sessions). */
+static uint32_t swovp_since = 0U;
+static uint32_t vlost_since = 0U;
+static float    s_vlost_nv_prev = 0.0f;   /* last seen contract voltage */
+static uint32_t s_vlost_nv_tick = 0U;     /* tick it last changed */
+#define VOUT_CONTRACT_SETTLE_MS  1000U    /* > tSrcTransition + PPS/AVS/fixed ramp */
+
 /* [FIX 2026-08-01] Fault code for a dead INA228 sensor. Continues the FAULT_*
  * list in main.h (12 = next free value); defined locally because this fix pass
  * only touches main.c. Safe for the decoders: both ui.c and cli.cpp use
@@ -310,7 +335,14 @@ static uint8_t g_ina_recover_fail_cycles = 0;  /* recoveries with no good read b
  * at the very top of main() before they are cleared via RMVF. Non-static so
  * cli.cpp can `extern uint32_t g_reset_cause;` for a diagnostics query. */
 uint32_t g_reset_cause = 0U;
-#define RESET_CAUSE_ABNORMAL  (RCC_CSR_BORRSTF | RCC_CSR_IWDGRSTF)
+/* [FIX 2026-11-15] CPU-fault handlers and Error_Handler now reset via
+ * NVIC_SystemReset (SFTRSTF), not the IWDG, so a bare BOR|IWDG mask missed
+ * every crash reset. A software reset counts as abnormal only when the crash
+ * breadcrumb (DIAG_STAGE_CRASH_BIT) says it came from a fault/error handler —
+ * deliberate reboots (menu Save&Reboot, CLI reboot, fwup) stay normal. */
+#define RESET_CAUSE_ABNORMAL  (RCC_CSR_BORRSTF | RCC_CSR_IWDGRSTF | RCC_CSR_WWDGRSTF)
+static uint8_t  g_diag_prev_stage = 0U;   /* last stage reached by the previous boot */
+static uint8_t  g_diag_prev_crash = 0U;   /* previous boot ended in a fault/error handler */
 /* "Output was enabled" breadcrumb that must survive a system reset: TAMP
  * backup register BKP4R. Backup-domain registers are untouched by the startup
  * code and by every system reset source (IWDG/BOR/SFT/PIN); they only clear
@@ -502,6 +534,204 @@ static void boot_restore_lowest(void)
     if (lowest_mv >= 3300U) axxpd_request_voltage(lowest_mv, lowest_ma);
 }
 
+/* ---------------------------------------------------------------------------
+ * [FIX 2026-11-15] IWDG start (5.0 s). Called right after HAL_Init().
+ * ---------------------------------------------------------------------------*/
+static void iwdg_start(void)
+{
+    IWDG->KR  = 0x5555U;   /* unlock */
+    IWDG->PR  = 4U;        /* /64 prescaler */
+    IWDG->RLR = 2500U;     /* 2500 * (64/32000) = 5.0 s */
+    IWDG->KR  = 0xCCCCU;   /* start */
+}
+
+/* ---------------------------------------------------------------------------
+ * [FIX 2026-11-15] Diagnostics breadcrumb (TAMP backup registers, main.h).
+ * ---------------------------------------------------------------------------*/
+void Diag_SetStage(uint8_t stage)
+{
+    if (DIAG_BKP_MAGIC_REG != DIAG_BKP_MAGIC) return;
+    DIAG_BKP_STAGE_REG = (DIAG_BKP_STAGE_REG & ~0xFFU) | stage;
+}
+
+int Diag_Format(char *buf, int len)
+{
+    if (buf == NULL || len <= 0) return 0;
+    static const struct { uint32_t bit; const char *name; } k_rst[] = {
+        { RCC_CSR_BORRSTF,  "BOR"  }, { RCC_CSR_IWDGRSTF, "IWDG" },
+        { RCC_CSR_WWDGRSTF, "WWDG" }, { RCC_CSR_SFTRSTF,  "SFT"  },
+        { RCC_CSR_PINRSTF,  "PIN"  }, { RCC_CSR_LPWRRSTF, "LPWR" },
+        { RCC_CSR_OBLRSTF,  "OBL"  },
+    };
+    char rst[40];
+    int rn = 0;
+    rst[0] = '\0';
+    for (unsigned i = 0U; i < sizeof(k_rst) / sizeof(k_rst[0]); i++) {
+        if ((g_reset_cause & k_rst[i].bit) != 0U && rn < (int)sizeof(rst) - 6) {
+            rn += snprintf(&rst[rn], sizeof(rst) - (size_t)rn, "%s%s",
+                           rn ? "+" : "", k_rst[i].name);
+        }
+    }
+    if (rn == 0) snprintf(rst, sizeof(rst), "none");
+    uint8_t  valid  = (DIAG_BKP_MAGIC_REG == DIAG_BKP_MAGIC) ? 1U : 0U;
+    uint32_t freg   = valid ? DIAG_BKP_FAULT_REG : 0U;
+    uint32_t nmireg = valid ? DIAG_BKP_NMI_REG : 0U;
+    int n = snprintf(buf, (size_t)len,
+                     "rst=%s%s boots=%lu stage=%u fault=%lu nfault=%lu "
+                     "fault_pc=0x%08lX lr=0x%08lX cfsr=0x%08lX hfsr=0x%08lX "
+                     "bl_mbox=%lu ecc_set=%lu",
+                     rst, g_diag_prev_crash ? "(crash)" : "",
+                     (unsigned long)(valid ? DIAG_BKP_BOOTS_REG : 0U),
+                     (unsigned)g_diag_prev_stage,
+                     (unsigned long)(freg >> 24), (unsigned long)(freg & 0x00FFFFFFU),
+                     (unsigned long)(valid ? DIAG_BKP_PC_REG : 0U),
+                     (unsigned long)(valid ? DIAG_BKP_LR_REG : 0U),
+                     (unsigned long)(valid ? DIAG_BKP_CFSR_REG : 0U),
+                     (unsigned long)(valid ? DIAG_BKP_HFSR_REG : 0U),
+                     (unsigned long)(nmireg & 0xFFFFU), (unsigned long)(nmireg >> 16));
+    if (n < 0) return 0;
+    return (n >= len) ? (len - 1) : n;
+}
+
+/* ---------------------------------------------------------------------------
+ * [FIX 2026-11-15] Charger-side VBUS from V_SENSE (PB1) via ADC3, which runs
+ * in continuous conversion from init (MX_ADC3_Init USER CODE 2). PB1 also
+ * feeds COMP1_INP: on the G4 an analog-mode pad can be connected to several
+ * analog inputs at once (RM0440 GPIO "analog configuration" — the ADC channel
+ * switch and the COMP input are independent); the same channel converted
+ * back-to-back leaves the S/H cap at the pin voltage, so sampling causes no
+ * meaningful kickback on the comparator node. Reading DR is non-blocking and
+ * side-effect free for this purpose (overrun mode = overwrite), so this is
+ * safe from SysTick/ISR context.
+ * ---------------------------------------------------------------------------*/
+static volatile uint8_t s_vbus_adc_running = 0U;
+
+uint32_t Vbus_InputMv(void)
+{
+    if (!s_vbus_adc_running || (ADC3->CR & ADC_CR_ADSTART) == 0U) return 0xFFFFFFFFU;
+    uint32_t raw = ADC3->DR & 0xFFFU;
+    /* mV = raw/4095 * 3300 mV / (2.2/102.2) — VDDA = 3.3 V (same reference
+     * assumption as OVP_SetThreshold). */
+    return (uint32_t)(((uint64_t)raw * 3300U * 1022U) / (4095U * 22U));
+}
+
+/* ---------------------------------------------------------------------------
+ * [FIX 2026-11-15] Fault latch helpers — the single owner of the
+ * "g_hw_fault=1; g_fault_source=X; Output_Disable[_ISR](); beep; log" pattern.
+ *   fault_latch()     — main-loop context (full Output_Disable incl. the
+ *                       deferred last-V/I save).
+ *   fault_latch_isr() — ISR/SysTick context (Output_Disable_ISR: GPIO only).
+ * ---------------------------------------------------------------------------*/
+static uint16_t meas_mv(void)
+{
+    float v = g_ina_reading.voltage_v * 1000.0f;
+    return (v > 0.0f) ? (uint16_t)((v < 65535.0f) ? v : 65535.0f) : 0U;
+}
+
+static uint16_t meas_ma(void)
+{
+    float a = g_ina_reading.current_a * 1000.0f;
+    return (a > 0.0f) ? (uint16_t)((a < 65535.0f) ? a : 65535.0f) : 0U;
+}
+
+static void fault_latch(uint8_t source, uint16_t mv, uint16_t ma)
+{
+    /* First cause wins: several software checks run in one pass and used to
+     * overwrite each other's source and log the same event twice. */
+    if (g_hw_fault) { if (g_output_enabled) Output_Disable(); return; }
+    g_hw_fault = 1;
+    g_fault_source = source;
+    Output_Disable();
+    g_fault_pending_beep = 1;
+    FaultLog_Push(source, mv, ma);
+}
+
+static void fault_latch_isr(uint8_t source, uint16_t mv, uint16_t ma)
+{
+    g_hw_fault = 1;
+    g_fault_source = source;
+    Output_Disable_ISR();
+    g_fault_pending_beep = 1;
+    FaultLog_Push(source, mv, ma);
+}
+
+/* ---------------------------------------------------------------------------
+ * [FIX 2026-11-15] F4 — boot-selector PDO request, verified and retried.
+ * ---------------------------------------------------------------------------*/
+#define BOOTREQ_TRIES      3U      /* total attempts */
+#define BOOTREQ_RETRY_MS   700U    /* per attempt -> ~2.1 s window */
+static uint8_t  s_bootreq_state = 0U;   /* 0 = none, 1 = verifying, 2 = finished */
+static uint8_t  s_bootreq_tries = 0U;
+static uint8_t  s_bootreq_epr   = 0U;   /* pick needs EPR mode (>20 V fixed / EPR AVS) */
+static uint32_t s_bootreq_mv = 0U, s_bootreq_ma = 0U, s_bootreq_t = 0U;
+
+static uint8_t boot_request_pending(void) { return (s_bootreq_state == 1U) ? 1U : 0U; }
+
+/* Any user-initiated voltage change ends the boot verification so the retry
+ * can never override the user's newer choice. */
+void Boot_PdoRequestCancel(void) { if (s_bootreq_state == 1U) s_bootreq_state = 2U; }
+
+static void boot_request_issue(void)
+{
+    if (s_bootreq_epr && !axxpd_is_epr_active()) axxpd_enable_epr();
+    axxpd_request_voltage(s_bootreq_mv, s_bootreq_ma);
+}
+
+static void boot_request_service(uint32_t now)
+{
+    if (g_boot_pdo > 0U) {                       /* first pass after the selector */
+        g_boot_pdo = 0U;
+        uint32_t pdo  = BootSelector_GetSelectedPdo();
+        uint32_t type = (pdo >> 30U) & 0x3U;
+        uint32_t sub  = (pdo >> 28U) & 0x3U;
+        s_bootreq_mv = 0U; s_bootreq_ma = 0U; s_bootreq_epr = 0U;
+        if (pdo == 0U) return;
+        if (type == 0U) {                                    /* Fixed */
+            s_bootreq_mv = ((pdo >> 10U) & 0x3FFU) * 50U;
+            s_bootreq_ma = ((pdo >>  0U) & 0x3FFU) * 10U;
+            s_bootreq_epr = (s_bootreq_mv > 20000U) ? 1U : 0U;
+        } else if (type == 3U && sub == 0U) {                /* PPS: max V/I */
+            s_bootreq_mv = ((pdo >> 17U) & 0xFFU) * 100U;
+            s_bootreq_ma = ((pdo >>  0U) & 0x7FU) * 50U;
+        } else if (type == 3U && sub == 1U) {                /* EPR AVS: max V */
+            s_bootreq_mv = ((pdo >> 17U) & 0x1FFU) * 100U;
+            s_bootreq_epr = 1U;
+        }
+        if (s_bootreq_mv < 3300U) return;
+        s_bootreq_state = 1U;
+        s_bootreq_tries = 1U;
+        s_bootreq_t     = now;
+        boot_request_issue();
+        return;
+    }
+    if (s_bootreq_state != 1U) return;
+
+    if (axxpd_get_active_pdo_index() > 0U) {
+        uint32_t nv  = (uint32_t)(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+        uint32_t tol = s_bootreq_mv / 20U;
+        if (tol < 300U) tol = 300U;
+        if (nv + tol >= s_bootreq_mv && nv <= s_bootreq_mv + tol) {
+            s_bootreq_state = 2U;                 /* contract reached the pick */
+            return;
+        }
+    }
+    if ((uint32_t)(now - s_bootreq_t) < BOOTREQ_RETRY_MS) return;
+    if (s_bootreq_tries < BOOTREQ_TRIES) {
+        s_bootreq_tries++;
+        s_bootreq_t = now;
+        boot_request_issue();
+        return;
+    }
+    s_bootreq_state = 2U;
+    {
+        static char msg[32];
+        uint32_t nv = (uint32_t)(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+        snprintf(msg, sizeof(msg), "Request failed - %lu.%luV",
+                 (unsigned long)(nv / 1000U), (unsigned long)((nv % 1000U) / 100U));
+        UI_FlashMessage(msg, 6000U);
+    }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -532,9 +762,29 @@ int main(void)
   __HAL_RCC_PWR_CLK_ENABLE();
   __HAL_RCC_RTCAPB_CLK_ENABLE();
   HAL_PWR_EnableBkUpAccess();
-  if ((g_reset_cause & RESET_CAUSE_ABNORMAL) != 0U &&
-      BKP_OUTPUT_ON_REG == BKP_OUTPUT_ON_MAGIC) {
-      g_autostart_suppressed = 1;
+  /* [FIX 2026-11-15] Diagnostics breadcrumb (see main.h DIAG_BKP_*): validate
+   * the backup block, latch the previous boot's last stage + crash flag, bump
+   * the boot counter. Register writes only — no GPIO sampling, ~µs. */
+  if (DIAG_BKP_MAGIC_REG != DIAG_BKP_MAGIC) {
+      DIAG_BKP_BOOTS_REG = 0U; DIAG_BKP_STAGE_REG = 0U;
+      DIAG_BKP_PC_REG = 0U; DIAG_BKP_LR_REG = 0U;
+      DIAG_BKP_CFSR_REG = 0U; DIAG_BKP_HFSR_REG = 0U;
+      DIAG_BKP_FAULT_REG = 0U; DIAG_BKP_NMI_REG = 0U;
+      DIAG_BKP_MAGIC_REG = DIAG_BKP_MAGIC;
+  }
+  {
+      uint32_t st = DIAG_BKP_STAGE_REG;
+      g_diag_prev_stage = (uint8_t)(st & 0xFFU);
+      g_diag_prev_crash = ((st & DIAG_STAGE_CRASH_BIT) != 0U) ? 1U : 0U;
+      DIAG_BKP_BOOTS_REG = DIAG_BKP_BOOTS_REG + 1U;
+      DIAG_BKP_STAGE_REG = DIAG_STAGE_PRE_PD;   /* also clears the crash bit */
+  }
+  {
+      uint8_t abnormal = ((g_reset_cause & RESET_CAUSE_ABNORMAL) != 0U) ||
+                         ((g_reset_cause & RCC_CSR_SFTRSTF) != 0U && g_diag_prev_crash);
+      if (abnormal && BKP_OUTPUT_ON_REG == BKP_OUTPUT_ON_MAGIC) {
+          g_autostart_suppressed = 1;
+      }
   }
   BKP_OUTPUT_ON_REG = 0U;   /* consume the breadcrumb (one-shot) */
 
@@ -543,6 +793,13 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+  /* [FIX 2026-11-15] Start the IWDG at the very top (was: only after the boot
+   * selector + settle loop, leaving the whole boot unguarded). Every
+   * pre-main-loop wait is bounded far below the 5 s timeout: phase-1 PD loop
+   * 1 s, INA228/I2C 50 ms timeouts, LCD init ~0.2 s, boot-selector caps wait
+   * 15 s but refreshes the IWDG every pass (~5 ms), settle loop 500 ms with
+   * refresh. Four register writes — no boot-time cost. */
+  iwdg_start();
   /* USER CODE END Init */
 
   /* USER CODE BEGIN SysInit */
@@ -564,6 +821,8 @@ int main(void)
               break;
       }
   }
+  Diag_SetStage(DIAG_STAGE_PD_DONE);
+  IWDG->KR = 0xAAAAU;
 
   /* === PHASE 2: Switch to 128MHz (APB1=16MHz keeps UCPD timing correct) === */
   SystemClock_Config();
@@ -580,6 +839,25 @@ int main(void)
   MX_TIM8_Init();
   MX_DAC1_Init();
   /* USER CODE BEGIN 2 */
+  Diag_SetStage(DIAG_STAGE_CLOCK);
+
+  /* [FIX 2026-11-15] PA1 (LTC4368 SHDN) back to a plain push-pull GPIO.
+   * MX_TIM15_Init()'s MspPostInit left it in TIM15_CH1N alternate function
+   * (PA1 history: was PWM-driven) — TIM15 is never started, so the pin was
+   * undriven (external pull-down only) and BSRR/BRR writes (fault handlers,
+   * OCP retry, Output_Disable_ISR) had no effect until the first
+   * Output_Enable/Disable re-init. ODR is still LOW from MX_GPIO_Init, so the
+   * pin comes back driving SHDN low = output off. Output_Enable/Disable now
+   * only write the pin. */
+  {
+      GPIO_InitTypeDef gpio = {0};
+      HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_RESET);
+      gpio.Pin   = LTC4368_SHDN_Pin;
+      gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+      gpio.Pull  = GPIO_NOPULL;
+      gpio.Speed = GPIO_SPEED_FREQ_LOW;
+      HAL_GPIO_Init(LTC4368_SHDN_GPIO_Port, &gpio);
+  }
 
   /* --- Settings (load before OVP/OCP so values are available) --- */
   /* [shunt-3m4 branch] Second 6.8 mΩ paralleled on R5 => 3.4 mΩ: raises the
@@ -590,7 +868,16 @@ int main(void)
    * register doesn't overflow in the 10-13 A INA310 region (audit 2026-10-31).
    * Value comes from board_config.h — the single source of truth (also used by
    * the cli.cpp diag re-init). */
-  INA228_Init(&g_ina, &hi2c3, AXXPD_SHUNT_OHMS, AXXPD_IMAX_A);
+  /* [FIX 2026-11-15] Init return checked: one bus recovery + retry, then flag
+   * the failure (g_ina_cfg_ok=0). The ~1 s config check in the main loop keeps
+   * retrying a full init; the dead-sensor latch still guards an enabled
+   * output. */
+  if (INA228_Init(&g_ina, &hi2c3, AXXPD_SHUNT_OHMS, AXXPD_IMAX_A) != HAL_OK) {
+      I2C3_BusRecover();
+      g_ina_cfg_ok = (INA228_Init(&g_ina, &hi2c3, AXXPD_SHUNT_OHMS, AXXPD_IMAX_A) == HAL_OK) ? 1U : 0U;
+  } else {
+      g_ina_cfg_ok = 1U;
+  }
   Settings_Init();
 
   g_usb_initialized = 1;
@@ -610,7 +897,8 @@ int main(void)
    * Same call pattern as the settings menu and CLI 'protect ocp'. */
   {
       uint16_t ocp_ma = Settings_GetOcpMa();
-      INA228_SetAlertOverCurrent(&g_ina, (float)(ocp_ma > 0 ? ocp_ma : 5500) / 1000.0f);
+      if (INA228_SetAlertOverCurrent(&g_ina, (float)(ocp_ma > 0 ? ocp_ma : 5500) / 1000.0f) != HAL_OK)
+          g_ina_cfg_ok = 0U;   /* re-armed by the periodic config check */
   }
 
   /* --- Display splash (gated by Splash Screen setting) --- */
@@ -653,6 +941,7 @@ int main(void)
    * and go straight to the last used V/I (restored in the main loop once the
    * contract incl. EPR settles). Otherwise run the normal boot PDO selector. */
   if (!Settings_GetRememberBoot()) {
+      Diag_SetStage(DIAG_STAGE_SELECTOR);
       int sel = BootSelector_Run();
       if (sel > 0) g_boot_pdo = (uint8_t)sel;
   }
@@ -673,10 +962,31 @@ int main(void)
       axxpd_ensure_contract_flag();
   }
 
+  Diag_SetStage(DIAG_STAGE_SEL_DONE);
+
   /* EPR entry is handled as a non-blocking phase in the main loop
    * (see g_epr_boot_phase below).  No blocking wait here. */
   if (!axxpd_is_epr_active()) {
       axxpd_disable_epr_intent();
+  }
+
+  /* [FIX 2026-11-15] F2b — boot auto-EPR vs. the user's boot-selector pick.
+   * Why auto-EPR exists: EPR PDOs (28/36/48 V, EPR AVS) are only advertised
+   * after EPR mode entry, so the boot selector enters EPR while the user is
+   * browsing (1 s / 3 s) to LIST them, and the main loop re-tries at boot+3 s
+   * so the PDO screen can offer them when the selector was skipped. Once the
+   * user has PICKED a PDO (button press), though, an EPR_Mode(Enter) re-negotiates the
+   * contract (EPR Source_Capabilities -> new EPR_Request) and can replace
+   * the chosen SPR contract — and a Soft Reset on a failed first entry drops
+   * it to 5 V. So when the selector returned a pick, the main-loop auto-EPR
+   * is skipped: if EPR is already up, nothing changes; if the pick itself
+   * needs EPR (index >= 8 — only listable once EPR was up) the boot request
+   * below drives EPR entry for that PDO. EPR caps can still be reached later
+   * by selecting an EPR voltage manually. */
+  if (g_boot_pdo > 0U && BootSelector_UserPicked()) {
+      g_epr_boot_phase = 2;   /* an unattended 10 s auto-select (always the
+                               * first PDO, 5 V) keeps the pre-existing auto-EPR
+                               * so EPR PDOs still get listed */
   }
 
   /* "Restore last V/I" is applied in the main loop (g_boot_restore_vi) AFTER the
@@ -709,12 +1019,9 @@ int main(void)
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
 
-  /* Start IWDG here — after boot selector and all init is complete.
-   * Starting earlier causes watchdog reset during boot selector wait. */
-  IWDG->KR  = 0x5555U;   /* unlock */
-  IWDG->PR  = 4U;         /* /64 prescaler */
-  IWDG->RLR = 2500U;      /* 2500 * (64/32000) = 5.0 s */
-  IWDG->KR  = 0xCCCCU;   /* start */
+  /* IWDG already running since the top of main() (iwdg_start). */
+  IWDG->KR = 0xAAAAU;
+  Diag_SetStage(DIAG_STAGE_MAIN_LOOP);
 
   uint32_t boot_tick = HAL_GetTick(); /* overflow-safe reference for EPR boot */
   g_boot_t0 = boot_tick;              /* shared reference for the autostart countdown */
@@ -725,29 +1032,13 @@ int main(void)
 
       IWDG->KR = 0xAAAAU;  /* refresh watchdog */
 
-      /* Boot selector PDO request (one-shot, first iteration only) */
-      if (g_boot_pdo > 0) {
-          uint32_t pdo = BootSelector_GetSelectedPdo();
-          if (pdo != 0U) {
-              uint32_t type = (pdo >> 30U) & 0x3U;
-              if (type == 0U) {
-                  uint32_t mv = ((pdo >> 10U) & 0x3FFU) * 50U;
-                  uint32_t ma = ((pdo >>  0U) & 0x3FFU) * 10U;
-                  axxpd_request_voltage(mv, ma);
-              } else if (type == 3U) {
-                  uint32_t sub = (pdo >> 28U) & 0x3U;
-                  if (sub == 0U) {
-                      uint32_t max_mv = ((pdo >> 17U) & 0xFFU) * 100U;
-                      uint32_t max_ma = ((pdo >> 0U) & 0x7FU) * 50U;
-                      axxpd_request_voltage(max_mv, max_ma);
-                  } else if (sub == 1U) {
-                      uint32_t max_mv = ((pdo >> 17U) & 0x1FFU) * 100U;
-                      axxpd_request_voltage(max_mv, 0);
-                  }
-              }
-          }
-          g_boot_pdo = 0;
-      }
+      /* Boot selector PDO request — [FIX 2026-11-15] F4: verified + retried.
+       * It used to be a one-shot: a Reject / soft reset (e.g. an EPR entry
+       * still in flight from the selector) silently left the unit at 5 V. Now
+       * the request is re-issued up to BOOTREQ_TRIES times, BOOTREQ_RETRY_MS
+       * apart, until the negotiated contract matches the pick; if it never
+       * does, a flash message says so. Non-blocking (one check per pass). */
+      boot_request_service(now);
 
       /* PD stack tick (every iteration, ~1-2 ms) */
       axxpd_run();
@@ -860,18 +1151,38 @@ int main(void)
        * no active fault.  Waits for any pending V/I restore first so it arms at
        * the restored voltage. No voltage cap — gated only by contract + no fault. */
       if (g_boot_power_on && !g_boot_restore_vi && !g_output_enabled && !g_hw_fault
-          && g_epr_boot_phase >= 2 && axxpd_get_active_pdo_index() > 0
+          && g_epr_boot_phase >= 2 && !boot_request_pending()
+          && axxpd_get_active_pdo_index() > 0
           && (uint32_t)(now - g_boot_t0) >= (AUTOSTART_COUNTDOWN_S * 1000U)) {
           g_boot_power_on = 0;            /* fire once */
-          Output_Enable();
-          g_output_enabled = 1;
-          if (Settings_GetTimerSeconds() > 0) Timer_Start();
+          /* [FIX 2026-11-15] guarded enable (thermal/fault/cooldown checks);
+           * Output_Enable() itself sets g_output_enabled and starts the timer.
+           * Also waits for the verified boot-PDO request (F4) above. */
+          (void)Output_Enable_Guarded();
       }
 
-      /* INA228 power monitoring (10 ms / 100 Hz) */
+      /* INA228 power monitoring (10 ms / 100 Hz).
+       * [FIX 2026-11-15] Read split: V + I every pass (all protection that
+       * needs speed uses these), energy/charge/die temp at ~10 Hz — cuts the
+       * I2C burst per pass from 5 transactions to 2. */
       if ((now - last_ina_ms) >= INA228_SAMPLE_PERIOD_MS) {
           last_ina_ms = now;
-          if (INA228_ReadAll(&g_ina, &g_ina_reading) == HAL_OK) {
+          HAL_StatusTypeDef ina_st = INA228_ReadFast(&g_ina, &g_ina_reading);
+          if (ina_st == HAL_OK && (now - last_ina_slow_ms) >= INA228_SLOW_PERIOD_MS) {
+              last_ina_slow_ms = now;
+              /* A failed slow read only leaves energy/charge/temp one period
+               * stale; V/I validity (and the bus-recovery / dead-sensor
+               * accounting) is decided by the fast read alone. */
+              (void)INA228_ReadSlow(&g_ina, &g_ina_reading);
+          }
+          /* Contract-change tracker for the VOUT_LOST watchdog below: remote
+           * (CLI/SCPI/dashboard) PPS/AVS/fixed steps open no fault-suppression
+           * window, and the RDO flips on Accept BEFORE the source ramps. */
+          {
+              float nv_now = axxpd_get_negotiated_v();
+              if (nv_now != s_vlost_nv_prev) { s_vlost_nv_prev = nv_now; s_vlost_nv_tick = now; }
+          }
+          if (ina_st == HAL_OK) {
               g_ina_valid = 1;
               g_ina_fail  = 0;
               g_ina_recover_fail_cycles = 0;  /* [FIX 2026-08-01] sensor alive again */
@@ -907,11 +1218,7 @@ int main(void)
                   if (g_ina_recover_fail_cycles < 0xFFU) g_ina_recover_fail_cycles++;
                   if (g_output_enabled && !g_hw_fault &&
                       g_ina_recover_fail_cycles >= INA_FAIL_LATCH_N) {
-                      g_hw_fault = 1;
-                      g_fault_source = FAULT_INA_SENSOR;
-                      Output_Disable();
-                      g_fault_pending_beep = 1;
-                      FaultLog_Push(FAULT_INA_SENSOR, 0, 0);
+                      fault_latch(FAULT_INA_SENSOR, 0, 0);
                   }
               }
           }
@@ -923,13 +1230,7 @@ int main(void)
               {
                   uint16_t opp = Settings_GetOpp100mw();
                   if (opp > 0U && g_ina_reading.power_w * 10.0f > (float)opp) {
-                      g_hw_fault = 1;
-                      g_fault_source = FAULT_OPP;
-                      Output_Disable();
-                      g_fault_pending_beep = 1;
-                      FaultLog_Push(FAULT_OPP,
-                                    (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                                    (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                      fault_latch(FAULT_OPP, meas_mv(), meas_ma());
                   }
               }
               /* [FIX 2026-08-01] Contract-relative software OVP. The hardware
@@ -961,7 +1262,6 @@ int main(void)
                * new*1.2+2V latches exactly as before. Fail-safe: the
                * reference can never drop below the live contract. */
               {
-                  static uint32_t swovp_since = 0U;
                   static float    swovp_ref   = 0.0f;   /* held OVP reference (V) */
                   float nv = axxpd_get_negotiated_v();  /* contract V, 0 if none */
                   if (nv <= 1.0f) {
@@ -976,13 +1276,7 @@ int main(void)
                       if (swovp_since == 0U) swovp_since = now ? now : 1U;
                       else if ((now - swovp_since) >= OVP_SW_SUSTAIN_MS) {
                           swovp_since = 0U;
-                          g_hw_fault = 1;
-                          g_fault_source = FAULT_SW_OVP;   /* was FAULT_COMP_OVP (ambiguous) */
-                          Output_Disable();
-                          g_fault_pending_beep = 1;
-                          FaultLog_Push(FAULT_SW_OVP,
-                                        (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                                        (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                          fault_latch(FAULT_SW_OVP, meas_mv(), meas_ma());
                       }
                   } else {
                       swovp_since = 0U;
@@ -997,53 +1291,50 @@ int main(void)
                * INA310 fast-trip can likewise be masked once another fault latches
                * first. Symptom (seen on bench, rev 1.4 bring-up): a dead short
                * cuts the output in hardware but the UI keeps showing "ON" over a
-               * dead rail with no fault/beep/recovery. Catch it by the symptom:
-               * with an active contract and the output on, a sustained collapse of
-               * measured VOUT to <40% of the contract means the output path opened
-               * without us seeing the alert -> latch FAULT_VOUT_LOST so it
-               * annunciates. Gating avoids false trips: ocp_retry_count==0 &&
+               * dead rail with no fault/beep/recovery. Catch it by the symptom.
+               * Gating avoids false trips: ocp_retry_count==0 &&
                * !ocp_retry_pending leaves the OCP retry state machine (incl. the
                * large-capacitor dV-progress ride-through, which cycles the output
                * over many retries) fully in charge — the watchdog only arms when no
-               * retry sequence is running (ocp_retry_count stays >0 until a full
-               * OCP_RETRY_RESET_MS of survival). FIXED contracts only
-               * (!axxpd_is_pps_active) so a PPS/AVS CC-knee sag can't look like a
-               * collapse. The enclosing block already requires a fresh valid reading
-               * and excludes the suppression window (every voltage step opens a 2 s
-               * window). A voltage DOWN-step parks VOUT ABOVE the new contract
-               * (never <40%). And the collapse must persist VOUT_COLLAPSE_MS
-               * continuously. NOTE: 3.3 V PPS (nv<=4) is intentionally not covered
-               * here — the INA310 fast-trip is the primary catcher at every contract;
-               * this is only a backstop for a missed alert on a FIXED rail. */
+               * retry sequence is running. The enclosing block already requires a
+               * fresh valid reading and excludes the suppression window (every
+               * voltage request opens a >=1 s window, output enable 100 ms). A
+               * voltage DOWN-step parks VOUT ABOVE the new contract (never low).
+               * NOTE: 3.3 V PPS (nv<=4) is intentionally not covered — the INA310
+               * fast-trip is the primary catcher at every contract.
+               *
+               * Two arming fingerprints:
+               *  (a) dead-open: VOUT < 25 % of contract AND I < 0.1 A — the rail
+               *      is gone and nothing flows. Unambiguous on ANY contract type.
+               *      [FIX 2026-11-15] I4: now also armed on PPS/AVS (was FIXED
+               *      only, so a missed hardware trip at PPS/AVS left a silent dead
+               *      "ON"). A PPS/AVS source in current limit still delivers
+               *      current (PD sources cannot limit below ~1 A), so a CC knee
+               *      never reads I < 0.1 A; legit low PPS voltages are >= 25 % of
+               *      their own contract by definition.
+               *  (b) collapse: VOUT < 40 % of contract — also catches a charger
+               *      CC-fold overload. FIXED contracts only: on PPS/AVS a CC-mode
+               *      droop under load is normal operation.
+               * Dwell: dead-open latches fast (30 ms), a collapse still carrying
+               * current waits 200 ms (surge/overload that may recover). */
               {
-                  static uint32_t vlost_since = 0U;
                   float nv = axxpd_get_negotiated_v();  /* contract V, 0 if none */
-                  /* Arm purely on a FIXED-contract VOUT collapse (<40% of contract).
-                   * One gate catches BOTH roles: (a) a dead/opened output from a missed
-                   * hardware trip (current -> ~0) and (b) a charger CC-fold overload
-                   * (current pinned at the fold point). A healthy full-rated load holds
-                   * VOUT up and is already excluded by the 40% gate, so NO current
-                   * requirement is needed to reject it — and requiring one (I >= k*Imax)
-                   * would BLIND role (a), whose fingerprint is I ~ 0 (review 2026-10-30).
-                   * Current is used only to pick the dwell: an unambiguous dead-open
-                   * (VOUT <25% AND ~no current) latches fast; a collapse still carrying
-                   * current (surge/overload that may recover) waits the longer dwell. */
-                  if (ocp_retry_count == 0U && !ocp_retry_pending &&
-                      !axxpd_is_pps_active() && !axxpd_is_avs_active() && nv > 4.0f &&
-                      g_ina_reading.voltage_v < (nv * 0.40f)) {
-                      uint8_t dead_open = (g_ina_reading.voltage_v < (nv * 0.25f)) &&
-                                          (g_ina_reading.current_a < VOUT_OPEN_A);
+                  uint8_t variable = (axxpd_is_pps_active() || axxpd_is_avs_active()) ? 1U : 0U;
+                  uint8_t dead_open = (g_ina_reading.voltage_v < (nv * 0.25f)) &&
+                                      (g_ina_reading.current_a < VOUT_OPEN_A);
+                  uint8_t collapsed = (g_ina_reading.voltage_v < (nv * 0.40f));
+                  /* [FIX 2026-11-15] arm only on a contract that has been stable
+                   * >= VOUT_CONTRACT_SETTLE_MS: a remote step (no suppression
+                   * window) reads "new contract, old VOUT" until the source has
+                   * ramped — that is not a dead rail. */
+                  uint8_t settled = ((uint32_t)(now - s_vlost_nv_tick) >= VOUT_CONTRACT_SETTLE_MS);
+                  if (ocp_retry_count == 0U && !ocp_retry_pending && nv > 4.0f && settled &&
+                      (variable ? dead_open : collapsed)) {
                       uint32_t dwell = dead_open ? VOUT_COLLAPSE_FAST_MS : VOUT_COLLAPSE_MS;
                       if (vlost_since == 0U) vlost_since = now ? now : 1U;
                       else if ((now - vlost_since) >= dwell) {
                           vlost_since = 0U;
-                          g_hw_fault = 1;
-                          g_fault_source = FAULT_VOUT_LOST;
-                          Output_Disable();
-                          g_fault_pending_beep = 1;
-                          FaultLog_Push(FAULT_VOUT_LOST,
-                                        (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                                        (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                          fault_latch(FAULT_VOUT_LOST, meas_mv(), meas_ma());
                       }
                   } else {
                       vlost_since = 0U;
@@ -1052,27 +1343,17 @@ int main(void)
               /* Ah limit: accumulated charge exceeds target */
               {
                   uint32_t ah_lim = Settings_GetAhLimitMah();
-                  if (ah_lim > 0U && g_ina_reading.charge_ah * 1000.0f >= (float)ah_lim) {
-                      g_hw_fault = 1;
-                      g_fault_source = FAULT_AH_LIMIT;
-                      Output_Disable();
-                      g_fault_pending_beep = 1;
-                      FaultLog_Push(FAULT_AH_LIMIT,
-                                    (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                                    (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                  if (ah_lim > 0U &&
+                      g_ina_reading.charge_ah * 1000.0f >= (float)ah_lim) {
+                      fault_latch(FAULT_AH_LIMIT, meas_mv(), meas_ma());
                   }
               }
               /* Wh limit: accumulated energy exceeds target */
               {
                   uint32_t wh_lim = Settings_GetWhLimitMwh();
-                  if (wh_lim > 0U && g_ina_reading.energy_wh * 1000.0f >= (float)wh_lim) {
-                      g_hw_fault = 1;
-                      g_fault_source = FAULT_WH_LIMIT;
-                      Output_Disable();
-                      g_fault_pending_beep = 1;
-                      FaultLog_Push(FAULT_WH_LIMIT,
-                                    (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                                    (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                  if (wh_lim > 0U &&
+                      g_ina_reading.energy_wh * 1000.0f >= (float)wh_lim) {
+                      fault_latch(FAULT_WH_LIMIT, meas_mv(), meas_ma());
                   }
               }
               /* Charge-complete: current below threshold for N seconds */
@@ -1082,18 +1363,30 @@ int main(void)
                   if (cc_ma > 0U && g_ina_reading.current_a * 1000.0f < (float)cc_ma) {
                       if (cc_low_since == 0U) cc_low_since = now;
                       if ((now - cc_low_since) >= (uint32_t)cc_sec * 1000U) {
-                          g_hw_fault = 1;
-                          g_fault_source = FAULT_CHARGE_COMPLETE;
-                          Output_Disable();
-                          g_fault_pending_beep = 1;
-                          FaultLog_Push(FAULT_CHARGE_COMPLETE,
-                                        (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                                        (uint16_t)(g_ina_reading.current_a * 1000.0f));
+                          fault_latch(FAULT_CHARGE_COMPLETE, meas_mv(), meas_ma());
                           cc_low_since = 0;
                       }
                   } else {
                       cc_low_since = 0;
                   }
+              }
+          }
+      }
+
+      /* [FIX 2026-11-15] I5 — INA228 config read-back (~1 s). A chip reset
+       * (VBUS dip / ESD) silently restores SHUNT_CAL/SOVL defaults: current
+       * then reads wrong and the ALERT OCP sits at the default limit. On any
+       * mismatch (or after a failed init) re-write the config + the armed OCP
+       * limit. An I2C failure here is left to the read-failure path above. */
+      {
+          static uint32_t s_ina_cfg_t = 0U;
+          if ((now - s_ina_cfg_t) >= INA_CFG_CHECK_MS) {
+              s_ina_cfg_t = now;
+              HAL_StatusTypeDef cs = g_ina_cfg_ok ? INA228_CheckConfig(&g_ina) : HAL_ERROR;
+              if (cs == HAL_ERROR) {
+                  if (g_ina_cfg_ok) g_ina_cfg_restores++;
+                  g_ina_cfg_ok = (INA228_RestoreConfig(&g_ina) == HAL_OK &&
+                                  INA228_CheckConfig(&g_ina) == HAL_OK) ? 1U : 0U;
               }
           }
       }
@@ -1227,13 +1520,7 @@ int main(void)
 
           /* NTC sensor failure — sentinel value means sensor is broken */
           if (g_ntc_temp < -200.0f && g_output_enabled && !g_hw_fault) {
-              g_hw_fault = 1;
-              g_fault_source = FAULT_THERMAL;
-              Output_Disable();
-              g_fault_pending_beep = 1;
-              FaultLog_Push(FAULT_THERMAL,
-                            (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                            (uint16_t)(g_ina_reading.current_a * 1000.0f));
+              fault_latch(FAULT_THERMAL, meas_mv(), meas_ma());
           }
 
           /* Thermal warning at 60C — audible chirp, clears with 5C hysteresis */
@@ -1250,13 +1537,7 @@ int main(void)
 
           /* Thermal protection — shutdown at 85C */
           if (g_ntc_temp >= THERMAL_SHUTDOWN_C && g_output_enabled && !g_hw_fault) {
-              g_hw_fault = 1;
-              g_fault_source = FAULT_THERMAL;
-              Output_Disable();
-              g_fault_pending_beep = 1;
-              FaultLog_Push(FAULT_THERMAL,
-                            (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                            (uint16_t)(g_ina_reading.current_a * 1000.0f));
+              fault_latch(FAULT_THERMAL, meas_mv(), meas_ma());
           }
       }
 
@@ -1425,6 +1706,45 @@ int main(void)
           }
       }
 
+      /* [FIX 2026-11-15] I6 — INA228 ALERT level safety net (like the INA310
+       * one above). ALERT is LATCHED (ALATCH) and EXTI is edge-triggered, so a
+       * trip whose edge was consumed inside a suppression window — with the
+       * 200 ms post-suppression poll missed (main loop stalled on I2C
+       * recovery / flash erase / LCD) — left ALERT low forever: no fault, and
+       * every later overcurrent invisible (no new edge). Outside suppression
+       * and past the post-suppression window: clear the latch (only when the
+       * I2C clear succeeded), then if ALERT is still/again low >= 5 ms later
+       * (one conversion is ~2.4 ms) it is a live overcurrent — dispatch it
+       * through the normal EXTI path = the same OCP retry policy as a live
+       * edge (a re-assert after the clear normally arrives as a fresh EXTI
+       * edge anyway). A stale latch therefore costs one I2C read, never a
+       * nuisance trip. */
+      {
+          static uint32_t s_alert_clr_t  = 0U;   /* 0 = no clear pending */
+          static uint32_t s_alert_hold_t = 0U;   /* back-off after a failed clear */
+          if (g_output_enabled && !g_hw_fault &&
+              (int32_t)(g_fault_suppress_until - now) <= 0 &&
+              (int32_t)(now - g_fault_suppress_until) >= 200 &&
+              HAL_GPIO_ReadPin(INA228_ALERT_GPIO_Port, INA228_ALERT_Pin) == GPIO_PIN_RESET) {
+              if (s_alert_clr_t == 0U) {
+                  if ((uint32_t)(now - s_alert_hold_t) >= 100U) {
+                      if (INA228_ClearAlertLatch(&g_ina) == HAL_OK) {
+                          s_alert_clr_t = now ? now : 1U;
+                      } else {
+                          s_alert_hold_t = now;
+                      }
+                  }
+              } else if ((uint32_t)(now - s_alert_clr_t) >= 5U) {
+                  s_alert_clr_t = 0U;
+                  __disable_irq();
+                  HAL_GPIO_EXTI_Callback(INA228_ALERT_Pin);
+                  __enable_irq();
+              }
+          } else {
+              s_alert_clr_t = 0U;
+          }
+      }
+
       /* [FIX 2026-11-15] OVP comparator-chain ESD self-heal, every ~100 ms. */
       {
           static uint32_t s_ovp_refresh_t = 0U;
@@ -1440,18 +1760,23 @@ int main(void)
        * consuming one per loop iteration delivered queued presses a full
        * (sometimes slow) iteration late, which felt like missed input and
        * then like double-presses when the backlog drained. */
-      Buttons_Update();
       for (ButtonEvent_t ev = Buttons_GetEvent(); ev != BTN_NONE;
            ev = Buttons_GetEvent()) {
           if (ev != BTN_PWR_LONG
               && ev != BTN_INC_REPEAT && ev != BTN_DEC_REPEAT) {
               Buzzer_Click();
           }
+          /* [FIX 2026-11-15] I15: the UI lock never blocks turning the output
+           * OFF (PWR long = always off; PWR short while on = off). Only arming
+           * the output stays locked. */
+          uint8_t pwr_off_req = (ev == BTN_PWR_LONG) ||
+                                (ev == BTN_PWR_SHORT && UI_IsLocked() &&
+                                 (g_output_enabled || ocp_retry_pending));
           if ((ev == BTN_PWR_LONG || ev == BTN_PWR_SHORT) && g_hw_fault) {
               /* Fault active — only SELECT can clear it. Use the audible
                * turn-off tone for the rejected ON/OFF press. */
               Buzzer_Disable();
-          } else if (ev == BTN_PWR_LONG && !UI_IsLocked()) {
+          } else if (pwr_off_req) {
               g_output_enabled = 0;
               Output_Disable();
               Buzzer_Disable();
@@ -1472,11 +1797,12 @@ int main(void)
                        * was too quiet to notice). */
                       Buzzer_Disable();
                   } else if (!g_output_enabled &&
-                             (int32_t)(HAL_GetTick() - g_output_enable_tick) < (int32_t)OUTPUT_TOGGLE_COOLDOWN_MS) {
+                             (uint32_t)(HAL_GetTick() - g_output_enable_tick) < OUTPUT_TOGGLE_COOLDOWN_MS) {
                       /* Too soon after last enable — protect MOSFETs from
                        * thermal stress caused by repeated gate ramp cycles.
                        * Use the audible turn-off tone (the short fault chirp
-                       * was too quiet to notice). */
+                       * was too quiet to notice).
+                       * [FIX 2026-11-15] I3: unsigned elapsed-time compare. */
                       Buzzer_Disable();
                   } else {
                       __disable_irq();
@@ -1485,11 +1811,13 @@ int main(void)
                       __enable_irq();
                       if (en) { Output_Enable(); Buzzer_Enable(); }
                       else    { Output_Disable(); Buzzer_Disable();
-                                /* Clear any fault triggered by the discharge
-                                 * transient (COMP1 OVP, LTC4368 FLT).  The
-                                 * user intentionally turned off the output —
-                                 * the transient is not a real fault. */
-                                g_hw_fault = 0; g_fault_source = FAULT_NONE;
+                                /* [FIX 2026-11-15] M1: no longer clears
+                                 * g_hw_fault/g_fault_source here — this branch
+                                 * only runs with no fault latched, so the clear
+                                 * could only ever discard a REAL fault that an
+                                 * ISR latched in between. Output_Disable opens
+                                 * a 500 ms window that covers the discharge
+                                 * transient. Drop a stale latched ALERT. */
                                 INA228_ClearAlertLatch(&g_ina); }
                   }
               }
@@ -1518,11 +1846,7 @@ int main(void)
       /* Timer auto-shutoff */
       if (timer_running && (int32_t)(now - timer_end_tick) >= 0) {
           timer_running = 0;
-          g_hw_fault = 1;
-          g_fault_source = FAULT_TIMER;
-          Output_Disable();
-          FaultLog_Push(FAULT_TIMER, 0, 0);
-          g_fault_pending_beep = 1;
+          fault_latch(FAULT_TIMER, 0, 0);
       }
 
     /* USER CODE END WHILE */
@@ -1666,13 +1990,13 @@ static void MX_ADC3_Init(void)
   hadc3.Init.ScanConvMode = ADC_SCAN_DISABLE;
   hadc3.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   hadc3.Init.LowPowerAutoWait = DISABLE;
-  hadc3.Init.ContinuousConvMode = DISABLE;
+  hadc3.Init.ContinuousConvMode = ENABLE;   /* [FIX 2026-11-15] free-running for Vbus_InputMv */
   hadc3.Init.NbrOfConversion = 1;
   hadc3.Init.DiscontinuousConvMode = DISABLE;
   hadc3.Init.ExternalTrigConv = ADC_SOFTWARE_START;
   hadc3.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
   hadc3.Init.DMAContinuousRequests = DISABLE;
-  hadc3.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+  hadc3.Init.Overrun = ADC_OVR_DATA_OVERWRITTEN;  /* DR always holds the latest sample */
   hadc3.Init.OversamplingMode = DISABLE;
   if (HAL_ADC_Init(&hadc3) != HAL_OK)
   {
@@ -1692,11 +2016,18 @@ static void MX_ADC3_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN ADC3_Init 2 */
-  /* ADC3 left idle (single-shot, not started). The firmware VBUS-sag analog-watchdog
-   * that briefly lived here was removed 2026-10-31: the LTC4368 breaker already cuts
-   * this overload first (proven on bench — fault latched as FAULT_LTC4368, the AWD
-   * never fired) and the watchdog cut mid-PD-transition caused a 20 V-select brownout.
-   * The brownout is a power-hold-up problem, handled in hardware (see rev-1.5 ECO). */
+  /* [FIX 2026-11-15] ADC3 free-runs on PB1 (V_SENSE) for Vbus_InputMv(): one
+   * calibration, then continuous conversion (~8 us/sample, 247.5-cycle
+   * sampling for the ~2.2 kOhm divider source). Measurement ONLY — it never
+   * cuts the output: the VBUS-sag analog watchdog removed 2026-10-31 stays
+   * removed (the LTC4368 breaker catches that overload first and the AWD cut
+   * mid-PD-transition caused a 20 V-select brownout; brownout = hold-up
+   * hardware, rev-1.5 ECO). On any HAL failure the ADC stays stopped and
+   * Vbus_InputMv() reports 0xFFFFFFFF. */
+  if (HAL_ADCEx_Calibration_Start(&hadc3, ADC_SINGLE_ENDED) == HAL_OK &&
+      HAL_ADC_Start(&hadc3) == HAL_OK) {
+      s_vbus_adc_running = 1U;
+  }
   /* USER CODE END ADC3_Init 2 */
 
 }
@@ -2359,14 +2690,11 @@ void Output_Enable(void) {
     g_ocp_retry_vout_prev = -1.0f;
     g_ocp_noprogress = 0;
     g_ocp_total_retries = 0;
+    swovp_since = 0U;   /* [FIX 2026-11-15] M4: fresh dwell trackers per session */
+    vlost_since = 0U;
     HAL_GPIO_WritePin(BLEED_CTRL_GPIO_Port, BLEED_CTRL_Pin, GPIO_PIN_RESET);
-    /* Drive SHDN high via PA1 GPIO — reconfigure from TIM15 AF to push-pull */
-    GPIO_InitTypeDef gpio = {0};
-    gpio.Pin = LTC4368_SHDN_Pin;
-    gpio.Mode = GPIO_MODE_OUTPUT_PP;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(LTC4368_SHDN_GPIO_Port, &gpio);
+    /* Drive SHDN high. [FIX 2026-11-15] PA1 is a plain GPIO output from init
+     * (restored after MX_TIM15_Init) — no per-call HAL_GPIO_Init needed. */
     HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
     g_output_enabled = 1;
     /* [FIX 2026-08-01] Reset-surviving breadcrumb: output is now live. If an
@@ -2382,7 +2710,7 @@ void Output_Enable(void) {
 /* Guarded enable for remote (CLI/SCPI) callers — enforces the same
  * re-enable protections as the POWER button path, which were previously
  * bypassed when controlling the output over serial:
- *   0 = enabled OK
+ *   0 = enabled OK (or already enabled — no-op)
  *   1 = blocked by the MOSFET toggle cooldown (1.5 s between enables,
  *       prevents gate-ramp thermal stress from rapid on/off cycling)
  *   2 = blocked by thermal cooldown (board still above 75 C)
@@ -2402,11 +2730,16 @@ uint8_t Output_Enable_Guarded(void) {
      * should be taught code 3 for a truthful "blocked" message. */
     if (g_hw_fault)
         return 3;
-    if (!g_output_enabled && g_ntc_temp >= THERMAL_COOLDOWN_C)
+    /* [FIX 2026-11-15] I3: already on -> success WITHOUT re-running
+     * Output_Enable() (a CLI `on` while on used to re-open the suppression
+     * window, zero the OCP retry/dV-progress state and pulse the INA310 RST
+     * with the output live). */
+    if (g_output_enabled)
+        return 0;
+    if (g_ntc_temp >= THERMAL_COOLDOWN_C)
         return 2;
-    if (!g_output_enabled &&
-        (int32_t)(HAL_GetTick() - g_output_enable_tick) < (int32_t)OUTPUT_TOGGLE_COOLDOWN_MS)
-        return 1;
+    if ((uint32_t)(HAL_GetTick() - g_output_enable_tick) < OUTPUT_TOGGLE_COOLDOWN_MS)
+        return 1;   /* [FIX 2026-11-15] I3: unsigned elapsed-time compare */
     Output_Enable();
     return 0;
 }
@@ -2438,13 +2771,7 @@ void Output_Disable(void) {
     /* Suppress fault ISRs during discharge transient — the LM5166 PGOOD
      * and COMP1 OVP can glitch as the output caps discharge. */
     Fault_SuppressFor(500U);
-    /* Drive SHDN low via PA1 GPIO */
-    GPIO_InitTypeDef gpio = {0};
-    gpio.Pin = LTC4368_SHDN_Pin;
-    gpio.Mode = GPIO_MODE_OUTPUT_PP;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(LTC4368_SHDN_GPIO_Port, &gpio);
+    /* Drive SHDN low via PA1 GPIO (plain output since init) */
     HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_RESET);
     /* Enable bleed resistor to discharge output caps */
     HAL_GPIO_WritePin(BLEED_CTRL_GPIO_Port, BLEED_CTRL_Pin, GPIO_PIN_SET);
@@ -2546,13 +2873,7 @@ static void comp_ovp_latch(uint8_t why) {
     g_comp_ovp_latch_why = why;
     g_comp_ovp_pending_tick = 0U;
     s_comp_ovp_burst_n = 0U;
-    g_hw_fault = 1;
-    g_fault_source = FAULT_COMP_OVP;
-    Output_Disable_ISR();
-    g_fault_pending_beep = 1;
-    FaultLog_Push(FAULT_COMP_OVP,
-                  (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                  (uint16_t)(g_ina_reading.current_a * 1000.0f));
+    fault_latch_isr(FAULT_COMP_OVP, meas_mv(), meas_ma());
 }
 
 static void comp_ovp_arm(void) {
@@ -2626,11 +2947,7 @@ static void tpd_flt_arm(void) {
 static void tpd_flt_latch(void) {   /* IRQs masked by caller */
     g_tpd_flt_pending_tick = 0U;
     s_tpd_burst_n = 0U;
-    g_hw_fault = 1;
-    g_fault_source = FAULT_TPD4S480;
-    Output_Disable_ISR();
-    g_fault_pending_beep = 1;
-    FaultLog_Push(FAULT_TPD4S480, 0, 0);
+    fault_latch_isr(FAULT_TPD4S480, 0, 0);
 }
 
 static void tpd_flt_confirm_tick(uint32_t now) {   /* IRQs masked by caller */
@@ -2758,14 +3075,9 @@ static void ocp_handle_trip(uint8_t fault_source) {
         ocp_retry_pending = 1;
         /* Don't set g_hw_fault — no error screen yet */
     } else {
-        /* Real fault or retries exhausted — latch off permanently */
-        g_hw_fault = 1;
-        g_fault_source = fault_source;
-        Output_Disable_ISR();
-        g_fault_pending_beep = 1;
-        ocp_retry_count = 0;
-        ocp_retry_pending = 0;
-        FaultLog_Push(fault_source, 0, 0);
+        /* Real fault or retries exhausted — latch off permanently.
+         * (Output_Disable_ISR also clears the retry bookkeeping.) */
+        fault_latch_isr(fault_source, 0, 0);
     }
 }
 
@@ -2897,6 +3209,7 @@ void App_SetTargetVoltage(uint32_t mv, uint32_t ma)
      * while still on the old non-EPR contract commits to flash immediately;
      * once EPR is active the write defers (10s timeout / EPR drop). */
     if (mv >= 3300U) Settings_SaveLastSettings(mv, ma);
+    Boot_PdoRequestCancel();   /* [FIX 2026-11-15] user choice beats the boot-PDO retry */
     axxpd_request_voltage(mv, ma);
 }
 
@@ -2921,12 +3234,19 @@ void Error_Handler(void)
   __HAL_RCC_GPIOC_CLK_ENABLE();
   LTC4368_SHDN_GPIO_Port->BRR = LTC4368_SHDN_Pin;   /* SHDN low   = output off */
   BLEED_CTRL_GPIO_Port->BSRR  = BLEED_CTRL_Pin;     /* BLEED high = bleed on   */
-  /* Start IWDG if not already running, so device resets instead of hanging */
-  IWDG->KR  = 0x5555U;
-  IWDG->PR  = 4U;
-  IWDG->RLR = 100U;  /* Short timeout for quick reset */
-  IWDG->KR  = 0xCCCCU;
-  while (1) { }  /* IWDG will reset the device */
+  /* [FIX 2026-11-15] M5: reset at once. The old "short IWDG" trick did not
+   * work once the IWDG was running (a new RLR only applies at the next
+   * refresh, which never came) — a fatal error took the full 5 s timeout.
+   * Breadcrumb first so the next boot reports it (Diag_Format: fault=5). */
+  if (DIAG_BKP_MAGIC_REG == DIAG_BKP_MAGIC) {
+      DIAG_BKP_FAULT_REG = (DIAG_FAULT_ERROR << 24) | ((DIAG_BKP_FAULT_REG + 1U) & 0x00FFFFFFU);
+      DIAG_BKP_PC_REG    = (uint32_t)__builtin_return_address(0);
+      DIAG_BKP_LR_REG    = 0U;
+      DIAG_BKP_STAGE_REG |= DIAG_STAGE_CRASH_BIT;
+  }
+  __DSB();
+  NVIC_SystemReset();
+  while (1) { }
   /* USER CODE END Error_Handler_Debug */
 }
 #ifdef USE_FULL_ASSERT

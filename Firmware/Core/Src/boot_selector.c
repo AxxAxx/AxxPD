@@ -18,12 +18,13 @@
  * SELECTING: scrollable PDO list with cursor. EPR entry is attempted at the
  *   1-second mark (cable_emu enabled first to answer SOP' if VCONN is absent).
  *   The PDO list updates dynamically as EPR PDOs arrive after the SPR contract.
- *   Auto-selects the last-used PDO after 10 s unless the user presses a button.
+ *   Auto-selects the first PDO (5 V) after 10 s unless the user presses a button.
  *
  * Returns: 1-based PDO index on selection, or 0 if the feature is disabled.
  *
  * The caller must have already initialised the LCD, buttons and PD stack.
- * This function blocks and internally ticks axxpd_run() / Buttons_Update().
+ * This function blocks and internally ticks axxpd_run() (buttons are
+ * debounced from SysTick; events are drained here).
  */
 
 #include "boot_selector.h"
@@ -156,6 +157,26 @@ static uint8_t fetch_all_pdos(uint32_t *buf)
         if (t == PDO_TYPE_APDO && s == APDO_SUB_AVS) buf[n++] = tmp[i];
     }
     return n;
+}
+
+/* Identity key of a PDO for re-locating the cursor after a caps refresh:
+ * type + subtype + voltage field(s), ignoring current/power bits (EPR
+ * re-advertisement may change those). */
+static uint32_t pdo_key(uint32_t pdo)
+{
+    uint32_t type = (pdo >> 30U) & 0x3U;
+    if (type == PDO_TYPE_FIXED) return pdo & 0xC00FFC00U;  /* type + voltage[19:10] */
+    if (type == PDO_TYPE_APDO)  return pdo & 0xF3FEFF00U;  /* type/sub + max V[25:17] + min V[15:8] */
+    return pdo;
+}
+
+/* Index of `want` in list (exact match first, then same key), else 0. */
+static uint8_t find_pdo(const uint32_t *list, uint8_t n, uint32_t want)
+{
+    if (want == 0U) return 0U;
+    for (uint8_t i = 0U; i < n; i++) if (list[i] == want) return i;
+    for (uint8_t i = 0U; i < n; i++) if (pdo_key(list[i]) == pdo_key(want)) return i;
+    return 0U;
 }
 
 /* -------------------------------------------------------------------------
@@ -390,9 +411,16 @@ static void draw_connecting(uint8_t dots)
 static uint8_t  s_src_epr_capable = 0U;
 static uint32_t s_selected_pdo = 0U;
 
+static uint8_t  s_user_picked = 0U;   /* 1 = confirmed by a button press */
+
 uint32_t BootSelector_GetSelectedPdo(void)
 {
     return s_selected_pdo;
+}
+
+uint8_t BootSelector_UserPicked(void)
+{
+    return s_user_picked;
 }
 
 /* -------------------------------------------------------------------------
@@ -419,7 +447,7 @@ int BootSelector_Run(void)
     uint8_t         epr_shown     = 0U;  /* set once "EPR" badge drawn on title bar */
     uint32_t        dot_tick  = 0U;   /* last "Connecting..." dot animation update */
     uint8_t         dot_phase = 0U;   /* current dot count 1..3 */
-    uint32_t        last_btn_tick = 0U;  /* debounce: last Buttons_Update() call */
+    uint32_t        last_btn_tick = 0U;  /* last button-event poll */
 
     /* Do NOT clear screen — keep the splash logo visible for at least 500 ms
      * so the user sees the AxxPD branding even on fast-responding sources. */
@@ -453,17 +481,15 @@ int BootSelector_Run(void)
         /* IWDG refresh */
         IWDG->KR = 0xAAAAU;
 
-        /* Tick PD stack + buzzer */
+        /* Tick PD stack */
         axxpd_run();
-        Buzzer_Update();
 
         /* Poll buttons every ~2 ms for snappy response */
         ButtonEvent_t ev = BTN_NONE;
         uint32_t elapsed = now - last_btn_tick;
         if (elapsed >= 2U) {
             last_btn_tick = now;
-            Buttons_Update();
-            ev = Buttons_GetEvent();
+            ev = Buttons_GetEvent();   /* debounced in SysTick (Buttons_Tick) */
         }
 
         /* ----------------------------------------------------------------
@@ -499,18 +525,13 @@ int BootSelector_Run(void)
                     return 1;
                 }
 
-                /* Pre-select the last-used PDO (stored 1-based in flash).
-                 * Falls back to first PDO if setting is unset or out of range. */
-                uint8_t last = Settings_GetLastUsedPdo();
-                cursor = (last > 0U && last <= count) ? (uint8_t)(last - 1U) : 0U;
-
-                /* Set scroll so the pre-selected cursor is visible in the
-                 * 5-row viewport. If cursor is beyond the first page, scroll
-                 * to place it at the bottom of the visible area. */
+                /* Cursor starts on the first PDO (vSafe5V — the safe default
+                 * for the unattended auto-select). [FIX 2026-11-15] M13: the
+                 * old "pre-select last-used PDO" read a settings field that
+                 * nothing ever wrote (always 1) — dead code removed, the
+                 * behavior is unchanged. */
+                cursor = 0U;
                 scroll = 0U;
-                if (cursor >= LIST_ROWS) {
-                    scroll = (uint8_t)(cursor - LIST_ROWS + 1U);
-                }
 
                 user_touched      = 0U;
                 select_start_tick = now;   /* start the 10 s auto-select countdown */
@@ -555,17 +576,26 @@ int BootSelector_Run(void)
                 continue;
             }
             /* Dynamic PDO list update: after EPR entry succeeds, the source
-             * re-advertises caps with additional EPR PDOs (AVS/PPS). The count
-             * change triggers a full list redraw so new entries appear live. */
-            if (c != count) {
+             * re-advertises caps with additional EPR PDOs (AVS/PPS) and the
+             * sorted list changes under the cursor.
+             * [FIX 2026-11-15] I16: the cursor follows the PDO IDENTITY, not
+             * the index — re-locate the highlighted PDO in the new list
+             * (exact word, else same type + voltage range) so a SELECT right
+             * after a refresh confirms what the user was looking at. Also
+             * refresh on content changes with an unchanged count. */
+            if (c != count || memcmp(pdos, tmp, sizeof(uint32_t) * c) != 0) {
+                uint32_t sel_pdo = (count > 0U && cursor < count) ? pdos[cursor] : 0U;
                 count = c;
                 memcpy(pdos, tmp, sizeof(uint32_t) * count);
-                /* Clamp cursor/scroll to stay within the new (possibly smaller) list */
-                if (cursor >= count) cursor = (uint8_t)(count - 1U);
-                if (scroll + LIST_ROWS > count && count > LIST_ROWS)
-                    scroll = (uint8_t)(count - LIST_ROWS);
-                else if (count <= LIST_ROWS)
+                cursor = find_pdo(pdos, count, sel_pdo);
+                /* Keep the cursor inside the 5-row viewport */
+                if (cursor < scroll) scroll = cursor;
+                if (cursor >= (uint8_t)(scroll + LIST_ROWS))
+                    scroll = (uint8_t)(cursor - LIST_ROWS + 1U);
+                if (count <= LIST_ROWS)
                     scroll = 0U;
+                else if (scroll + LIST_ROWS > count)
+                    scroll = (uint8_t)(count - LIST_ROWS);
                 /* Full redraw since row content and count changed */
                 draw_list(pdos, count, scroll, cursor);
                 draw_scrollbar(count, scroll);
@@ -649,6 +679,7 @@ int BootSelector_Run(void)
             case BTN_PWR_SHORT: {
                 /* Confirm selection — show voltage, store PDO, return */
                 s_selected_pdo = pdos[cursor];
+                s_user_picked  = 1U;
                 {
                     uint32_t p = pdos[cursor], t = (p>>30)&3, mv = 0;
                     if (t == 0U) mv = ((p>>10)&0x3FF)*50;

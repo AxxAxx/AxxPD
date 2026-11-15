@@ -312,7 +312,5 @@ void LCD_PutStr(uint16_t x, uint16_t y,  char *str, UG_FONT* font, uint16_t colo
 /* Command functions */
 void LCD_TearEffect(uint8_t tear);
 
-/* Simple test function. */
-void LCD_Test(void);
 
 #endif // __ST7735_H__

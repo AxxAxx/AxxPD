@@ -29,7 +29,6 @@
 #include "stm32g4xx_hal.h"
 #include <string.h>
 #include <stddef.h>
-#include <stddef.h>
 
 /* ---------- Flash geometry ---------- */
 /* STM32G491 single-bank: bank 1 = 0x0800_0000..0x0803_FFFF (256 KB, pages 0-127)
@@ -134,6 +133,7 @@ void Settings_LoadDefaults(void)
     memset(&settings, 0, sizeof(settings));
 
     settings.magic = SETTINGS_MAGIC;
+    settings.layout_ver = SETTINGS_LAYOUT_VER;
 
     /* Mode defaults */
     settings.remember_boot    = 0;  /* NO */
@@ -181,6 +181,47 @@ void Settings_LoadDefaults(void)
     memcpy(settings.presets[0].name, "5V/3A\0\0", 8);
 }
 
+/* [FIX 2026-11-15] Per-field range check after a valid CRC. A CRC proves the
+ * page is what some firmware wrote, not that every field is in range for
+ * THIS firmware (older image, reuse of pad bytes, or a bug). Any field
+ * outside its menu range is replaced by its default; the rest is kept. */
+static void settings_sanitize(void)
+{
+    /* Default reference: run LoadDefaults on the mirror, keep a copy, put
+     * the loaded values back. */
+    Settings_t loaded = settings;
+    Settings_LoadDefaults();
+    Settings_t d = settings;
+    settings = loaded;
+#define FIX_BOOL(f)          do { if (settings.f > 1U) settings.f = d.f; } while (0)
+#define FIX_MAX(f, hi)       do { if (settings.f > (hi)) settings.f = d.f; } while (0)
+#define FIX_RANGE(f, lo, hi) do { if (settings.f < (lo) || settings.f > (hi)) settings.f = d.f; } while (0)
+    FIX_BOOL(remember_boot);   FIX_BOOL(boot_selector);  FIX_BOOL(serial_terminal);
+    FIX_BOOL(splash_screen);   FIX_BOOL(buzzer_enabled); FIX_BOOL(startup_beep);
+    FIX_BOOL(temp_fahrenheit); FIX_BOOL(power_on_boot);  FIX_BOOL(start_locked);
+    FIX_BOOL(autoscale_current);
+    FIX_RANGE(ocp_ma, 100U, 6000U);
+    FIX_RANGE(ovp_mv, 5000U, 55000U);
+    FIX_MAX(opp_100mw, 2400U);
+    FIX_MAX(ocp_retry, 2U);
+    FIX_MAX(timer_seconds, 3600U);
+    FIX_MAX(ah_limit_mah, 100000U);
+    FIX_MAX(wh_limit_mwh, 500000U);
+    FIX_MAX(charge_complete_ma, 5000U);
+    FIX_RANGE(charge_complete_sec, 5U, 300U);
+    FIX_RANGE(cal_v_offset_uv, -10000, 10000);
+    FIX_RANGE(cal_i_offset_ua, -10000, 10000);
+    FIX_MAX(graph_window, 3U);
+    FIX_RANGE(last_voltage_mv, 3300U, 50000U);
+    FIX_MAX(last_current_ma, 10000U);
+#undef FIX_BOOL
+#undef FIX_MAX
+#undef FIX_RANGE
+    /* Fields that index fixed-size arrays (unchanged policy: drop presets) */
+    if (settings.preset_count > PRESET_SLOTS) settings.preset_count = 0;
+    for (uint8_t i = 0; i < PRESET_SLOTS; i++) settings.presets[i].name[7] = '\0';
+}
+
 /* ------------------------------------------------------------------ */
 
 /* Set when saved settings were found CORRUPT at boot (CRC/magic mismatch on
@@ -219,6 +260,11 @@ void Settings_Init(void)
     if (settings.magic != SETTINGS_MAGIC) {
         invalid = 1;
     }
+    /* [FIX 2026-11-15] Layout version: 0 (legacy pad byte) and the current
+     * version share this layout; a newer one (firmware downgrade) does not. */
+    if (settings.layout_ver > SETTINGS_LAYOUT_VER) {
+        invalid = 1;
+    }
 
     if (invalid) {
         Settings_LoadDefaults();
@@ -227,34 +273,27 @@ void Settings_Init(void)
         }
     }
 
-    /* Bounds-check fields that index into fixed-size arrays */
-    if (settings.preset_count > PRESET_SLOTS) settings.preset_count = 0;
+    settings_sanitize();
 }
 
 /* ------------------------------------------------------------------ */
 #include "axxpd_main.h"
 
-/**
- * Perform the actual flash erase + program cycle.
- *
- * This stalls the CPU for ~50-100 ms (erase time) during which no
- * interrupts are serviced by the flash controller.  Callers must
- * ensure that the PD bus can tolerate the stall (see Settings_Save).
- */
-static void settings_do_flash_write(void)
+/* Lifetime count of settings saves that failed even after the retry
+ * (diagnostics). The RAM copy stays authoritative; the next boot sees
+ * either the old page or a CRC-invalid page (-> defaults + warning). */
+volatile uint32_t g_settings_write_errors = 0;
+
+/* One erase + program + read-back verify pass over write_buf.
+ * [FIX 2026-11-15] every HAL return is checked (incl. Unlock and the CRC
+ * doubleword) and the page is compared against write_buf afterwards. */
+static uint8_t settings_program_once(void)
 {
     FLASH_EraseInitTypeDef erase;
     uint32_t page_error = 0;
+    uint8_t ok = 1;
 
-    /* Build the write image in RAM: settings struct + CRC.
-     * Pre-fill with 0xFF so unused padding matches erased flash. */
-    memset(write_buf, 0xFF, sizeof(write_buf));
-    memcpy(write_buf, &settings, sizeof(Settings_t));
-
-    uint32_t crc = CRC_Calculate(&settings, sizeof(Settings_t));
-    memcpy(write_buf + CRC_OFFSET, &crc, sizeof(uint32_t));
-
-    HAL_FLASH_Unlock();
+    if (HAL_FLASH_Unlock() != HAL_OK) return 0;
 
     /* Erase the settings page.  The STM32G4 flash controller can
      * return transient errors when DMA (PD PHY) or SPI (display)
@@ -265,39 +304,65 @@ static void settings_do_flash_write(void)
     erase.NbPages   = 1;
     if (HAL_FLASHEx_Erase(&erase, &page_error) != HAL_OK) {
         page_error = 0;
-        if (HAL_FLASHEx_Erase(&erase, &page_error) != HAL_OK) {
-            HAL_FLASH_Lock();
-            return;   /* erase failed twice — abort, settings stay in RAM only */
+        if (HAL_FLASHEx_Erase(&erase, &page_error) != HAL_OK) ok = 0;
+    }
+
+    /* Program the settings data, then the CRC doubleword LAST: a partial
+     * write (failure or power loss) leaves no valid CRC, so the next boot
+     * loads safe defaults instead of a half-written struct. */
+    if (ok) {
+        const uint64_t *src = (const uint64_t *)write_buf;
+        uint32_t data_dwords = CRC_OFFSET / 8U;      /* data only, no CRC */
+        for (uint32_t i = 0; i < data_dwords; i++) {
+            if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD,
+                                  SETTINGS_FLASH_ADDR + i * 8U, src[i]) != HAL_OK) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok && HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD,
+                                    SETTINGS_FLASH_ADDR + CRC_OFFSET,
+                                    src[CRC_OFFSET / 8U]) != HAL_OK) {
+            ok = 0;
         }
     }
 
-    /* Program the settings data (excluding the CRC doubleword) as a
-     * sequence of 64-bit doublewords.  If any doubleword fails, skip
-     * the CRC write so that the next boot detects the partial write
-     * via CRC mismatch and loads safe defaults instead.              */
-    const uint64_t *src = (const uint64_t *)write_buf;
-    uint32_t addr       = SETTINGS_FLASH_ADDR;
-    uint32_t data_dwords = CRC_OFFSET / 8U;      /* data only, no CRC */
+    (void)HAL_FLASH_Lock();
 
-    uint8_t write_ok = 1;
-    for (uint32_t i = 0; i < data_dwords; i++) {
-        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr, src[i]) != HAL_OK) {
-            write_ok = 0;
-            break;   /* partial write — CRC intentionally not written */
-        }
-        addr += 8;
+    /* Read-back verify. HAL_FLASHEx_Erase flushed the flash caches, so this
+     * reads the array, not a stale cache line. */
+    if (ok && memcmp((const void *)SETTINGS_FLASH_ADDR, write_buf, TOTAL_WRITE_SIZE) != 0) {
+        ok = 0;
+    }
+    return ok;
+}
+
+/**
+ * Perform the actual flash erase + program cycle.
+ *
+ * This stalls the CPU for ~50-100 ms (erase time) during which no
+ * interrupts are serviced by the flash controller.  Callers must
+ * ensure that the PD bus can tolerate the stall (see Settings_Save).
+ * [FIX 2026-11-15] verified, with ONE full erase+program retry on failure.
+ */
+static void settings_do_flash_write(void)
+{
+    settings.layout_ver = SETTINGS_LAYOUT_VER;
+
+    /* Build the write image in RAM: settings struct + CRC.
+     * Pre-fill with 0xFF so unused padding matches erased flash. */
+    memset(write_buf, 0xFF, sizeof(write_buf));
+    memcpy(write_buf, &settings, sizeof(Settings_t));
+
+    uint32_t crc = CRC_Calculate(&settings, sizeof(Settings_t));
+    memcpy(write_buf + CRC_OFFSET, &crc, sizeof(uint32_t));
+
+    if (!settings_program_once() && !settings_program_once()) {
+        g_settings_write_errors++;
     }
 
-    /* Only write the CRC doubleword if all data was successfully programmed.
-     * On partial failure the missing CRC causes Settings_Init to fall back
-     * to defaults on the next boot. */
-    if (write_ok) {
-        HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD,
-                          SETTINGS_FLASH_ADDR + CRC_OFFSET,
-                          src[CRC_OFFSET / 8U]);
-    }
-
-    HAL_FLASH_Lock();
+    /* Cleared either way: a failing flash must not turn every main-loop pass
+     * into another ~50 ms erase stall. */
     settings_save_pending = 0;
     settings_adjust_dirty = 0;   /* full struct just persisted — coalesced save no longer needed */
 }
@@ -492,7 +557,6 @@ void Settings_SaveLastSettings(uint32_t mv, uint32_t ma)
     Settings_Save();
 }
 
-uint8_t Settings_GetLastUsedPdo(void)     { return settings.last_used_pdo; }
 
 /* ------------------------------------------------------------------ */
 /*  Preset accessors                                                  */

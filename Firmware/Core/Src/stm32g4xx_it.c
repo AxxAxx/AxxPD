@@ -68,6 +68,46 @@ static inline void fault_kill_output(void)
   BLEED_CTRL_GPIO_Port->BSRR   = BLEED_CTRL_Pin;     /* bleed on: discharge  */
 }
 
+/* [FIX 2026-11-15] Diagnostics breadcrumb for CPU faults. Entered from the
+ * naked fault-handler stubs below with r0 = the exception stack frame (MSP or
+ * PSP per EXC_RETURN bit 2) and r1 = fault type. Kills the output FIRST, then
+ * records the stacked PC/LR + CFSR/HFSR in TAMP backup registers (direct
+ * register writes, no HAL) and takes a clean reset. The frame pointer is
+ * range-checked before it is dereferenced so a fault caused by a corrupt
+ * stack pointer cannot escalate into lockup here. */
+void diag_fault_entry(const uint32_t *frame, uint32_t type) __attribute__((used, noreturn));
+void diag_fault_entry(const uint32_t *frame, uint32_t type)
+{
+  fault_kill_output();
+  uint32_t pc = 0U, lr = 0U;
+  uint32_t f = (uint32_t)frame;
+  if ((f & 3U) == 0U && f >= SRAM1_BASE && f <= (0x2001C000UL - 32U)) {
+    lr = frame[5];
+    pc = frame[6];
+  }
+  if (DIAG_BKP_MAGIC_REG == DIAG_BKP_MAGIC) {   /* backup domain valid + writable */
+    DIAG_BKP_PC_REG   = pc;
+    DIAG_BKP_LR_REG   = lr;
+    DIAG_BKP_CFSR_REG = SCB->CFSR;
+    DIAG_BKP_HFSR_REG = SCB->HFSR;
+    DIAG_BKP_FAULT_REG = (type << 24) | ((DIAG_BKP_FAULT_REG + 1U) & 0x00FFFFFFU);
+    DIAG_BKP_STAGE_REG |= DIAG_STAGE_CRASH_BIT;
+  }
+  __DSB();
+  NVIC_SystemReset();
+}
+
+/* Naked stubs (basic asm only, as GCC requires in naked functions): pick the
+ * active stack pointer and tail-call the C handler. n = literal DIAG_FAULT_*. */
+#define DIAG_FAULT_STUB(n)             \
+  __asm volatile(                      \
+    "tst lr, #4         \n"            \
+    "ite eq             \n"            \
+    "mrseq r0, msp      \n"            \
+    "mrsne r0, psp      \n"            \
+    "movs r1, #" #n "   \n"            \
+    "b diag_fault_entry \n")
+
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -115,6 +155,9 @@ void NMI_Handler(void)
          * context is bounded (~25 ms, hardware always clears BSY) and is
          * the last thing before the reset below anyway. */
         Settings_EraseSelf();
+        /* [FIX 2026-11-15] diag: count settings-page ECC recoveries */
+        if (DIAG_BKP_MAGIC_REG == DIAG_BKP_MAGIC)
+          DIAG_BKP_NMI_REG += 0x10000U;
       }
       else if (fail >= APP_BASE && fail < APP_END)
       {
@@ -124,6 +167,10 @@ void NMI_Handler(void)
         volatile uint32_t *req = (volatile uint32_t *)BL_REQ_ADDR;
         req[0] = BL_REQ_MAGIC;
         req[1] = ~BL_REQ_MAGIC;
+        /* [FIX 2026-11-15] diag: count bootloader-mailbox arms (low 16 bits) */
+        if (DIAG_BKP_MAGIC_REG == DIAG_BKP_MAGIC)
+          DIAG_BKP_NMI_REG = (DIAG_BKP_NMI_REG & 0xFFFF0000U) |
+                             ((DIAG_BKP_NMI_REG + 1U) & 0xFFFFU);
         __DSB();
       }
     }
@@ -141,69 +188,53 @@ void NMI_Handler(void)
 /**
   * @brief This function handles Hard fault interrupt.
   */
+void HardFault_Handler(void) __attribute__((naked));
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-  /* [FIX 2026-08-01] Output off first, then clean reset (IWDG took ~5s). */
-  fault_kill_output();
-  NVIC_SystemReset();
+  /* [FIX 2026-11-15] output off + breadcrumb (stacked PC/LR, CFSR) +
+   * clean reset — all inside diag_fault_entry(). */
+  DIAG_FAULT_STUB(1);   /* DIAG_FAULT_HARD */
   /* USER CODE END HardFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_HardFault_IRQn 0 */
-    /* USER CODE END W1_HardFault_IRQn 0 */
-  }
 }
 
 /**
   * @brief This function handles Memory management fault.
   */
+void MemManage_Handler(void) __attribute__((naked));
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-  /* [FIX 2026-08-01] Output off first, then clean reset. */
-  fault_kill_output();
-  NVIC_SystemReset();
+  /* [FIX 2026-11-15] output off + breadcrumb (stacked PC/LR, CFSR) +
+   * clean reset — all inside diag_fault_entry(). */
+  DIAG_FAULT_STUB(2);   /* DIAG_FAULT_MEM */
   /* USER CODE END MemoryManagement_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_MemoryManagement_IRQn 0 */
-    /* USER CODE END W1_MemoryManagement_IRQn 0 */
-  }
 }
 
 /**
   * @brief This function handles Prefetch fault, memory access fault.
   */
+void BusFault_Handler(void) __attribute__((naked));
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-  /* [FIX 2026-08-01] Output off first, then clean reset. */
-  fault_kill_output();
-  NVIC_SystemReset();
+  /* [FIX 2026-11-15] output off + breadcrumb (stacked PC/LR, CFSR) +
+   * clean reset — all inside diag_fault_entry(). */
+  DIAG_FAULT_STUB(3);   /* DIAG_FAULT_BUS */
   /* USER CODE END BusFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_BusFault_IRQn 0 */
-    /* USER CODE END W1_BusFault_IRQn 0 */
-  }
 }
 
 /**
   * @brief This function handles Undefined instruction or illegal state.
   */
+void UsageFault_Handler(void) __attribute__((naked));
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-  /* [FIX 2026-08-01] Output off first, then clean reset. */
-  fault_kill_output();
-  NVIC_SystemReset();
+  /* [FIX 2026-11-15] output off + breadcrumb (stacked PC/LR, CFSR) +
+   * clean reset — all inside diag_fault_entry(). */
+  DIAG_FAULT_STUB(4);   /* DIAG_FAULT_USAGE */
   /* USER CODE END UsageFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_UsageFault_IRQn 0 */
-    /* USER CODE END W1_UsageFault_IRQn 0 */
-  }
 }
 
 /**
@@ -251,6 +282,14 @@ void PendSV_Handler(void)
 void SysTick_Handler(void)
 {
   /* USER CODE BEGIN SysTick_IRQn 0 */
+  /* [FIX 2026-11-15] Tick + fault confirms FIRST: a long axxpd_tick_pd() used
+   * to run before HAL_IncTick(), delaying (and with a nested-pending SysTick,
+   * dropping) ticks and stretching the 1 ms confirm-before-latch timing. */
+  /* USER CODE END SysTick_IRQn 0 */
+  HAL_IncTick();
+  /* USER CODE BEGIN SysTick_IRQn 1 */
+  Fault_ConfirmTick();     /* [FIX 2026-11-14/15] COMP1 OVP + TPD4S480 FLT confirm-before-latch */
+
   static uint8_t pd_div = 0;
   static uint8_t btn_div = 0;
 
@@ -265,11 +304,6 @@ void SysTick_Handler(void)
       btn_div = 0;
       Buttons_Tick();
   }
-  /* USER CODE END SysTick_IRQn 0 */
-  HAL_IncTick();
-  /* USER CODE BEGIN SysTick_IRQn 1 */
-  Fault_ConfirmTick();     /* [FIX 2026-11-14/15] COMP1 OVP + TPD4S480 FLT confirm-before-latch */
-
   /* USER CODE END SysTick_IRQn 1 */
 }
 
@@ -397,20 +431,14 @@ void EXTI9_5_IRQHandler(void)
 }
 
 /**
-  * @brief EXTI lines 10-15 — INA228 alert (PB11), buttons (PB12-15)
+  * @brief EXTI lines 10-15 — INA228 alert (PB11)
   */
 void EXTI15_10_IRQHandler(void)
 {
-  if (__HAL_GPIO_EXTI_GET_IT(INA228_ALERT_Pin))
-    HAL_GPIO_EXTI_IRQHandler(INA228_ALERT_Pin);
-  if (__HAL_GPIO_EXTI_GET_IT(SW_1_Pin))
-    HAL_GPIO_EXTI_IRQHandler(SW_1_Pin);
-  if (__HAL_GPIO_EXTI_GET_IT(SW_2_Pin))
-    HAL_GPIO_EXTI_IRQHandler(SW_2_Pin);
-  if (__HAL_GPIO_EXTI_GET_IT(SW_3_Pin))
-    HAL_GPIO_EXTI_IRQHandler(SW_3_Pin);
-  if (__HAL_GPIO_EXTI_GET_IT(SW_4_Pin))
-    HAL_GPIO_EXTI_IRQHandler(SW_4_Pin);
+  /* Buttons (PB12-15) are plain polled inputs (no EXTI) — only the INA228
+   * ALERT line is an interrupt source on this vector. [FIX 2026-11-15]
+   * removed the dead SW_x branches. */
+  HAL_GPIO_EXTI_IRQHandler(INA228_ALERT_Pin);
 }
 
 /* USER CODE END 1 */

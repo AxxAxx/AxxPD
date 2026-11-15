@@ -76,13 +76,32 @@ void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
 void Output_Enable(void);
-uint8_t Output_Enable_Guarded(void);  /* CLI/remote: 0=OK, 1=toggle cooldown, 2=thermal */
+uint8_t Output_Enable_Guarded(void);  /* 0=OK (or already on), 1=toggle cooldown, 2=thermal, 3=fault latched */
 void Output_Disable(void);
 void OVP_CompConfirmTick(void);  /* COMP1 OVP confirm-before-latch (called by Fault_ConfirmTick) */
 void Fault_ConfirmTick(void);
 void Fault_SuppressFor(uint32_t ms);   /* extend (never shorten) the fault-suppression window */
-void Fault_Clear(void);                /* acknowledge/clear a latched fault (CLI clear, UI ack) */    /* SysTick 1 ms: COMP1 OVP + TPD4S480 FLT confirm-before-latch */
+void Fault_Clear(void);                /* acknowledge/clear a latched fault (CLI clear, UI ack) */
 void Output_Disable_ISR(void);  /* ISR-safe: GPIO+bleed only, defers flash save */
+
+/* [FIX 2026-11-15] Charger-side VBUS in mV from V_SENSE (PB1, ADC3 continuous
+ * conversion). Non-blocking, ISR/SysTick-safe (reads the latest ADC data
+ * register). Returns 0xFFFFFFFF if the ADC is not running yet. */
+uint32_t Vbus_InputMv(void);
+/* [FIX 2026-11-15] One-line diagnostics breadcrumb (reset cause, boot counter,
+ * last boot stage of the previous boot, last CPU fault PC/LR/CFSR, NMI mailbox
+ * arms). Returns the number of chars written (snprintf semantics, clamped). */
+int Diag_Format(char *buf, int len);
+/* Boot-stage breadcrumb values (TAMP backup register, survive reset). */
+#define DIAG_STAGE_PRE_PD      1U   /* main() entered, before PD negotiation */
+#define DIAG_STAGE_PD_DONE     2U   /* 16 MHz PD negotiation phase finished   */
+#define DIAG_STAGE_CLOCK       3U   /* switched to 128 MHz, peripherals up    */
+#define DIAG_STAGE_SELECTOR    4U   /* boot selector entered                  */
+#define DIAG_STAGE_SEL_DONE    5U   /* boot selector / settle finished        */
+#define DIAG_STAGE_MAIN_LOOP   6U   /* main loop reached                      */
+void Diag_SetStage(uint8_t stage);
+/* [FIX 2026-11-15] End the boot-PDO verify/retry (call on any user voltage pick). */
+void Boot_PdoRequestCancel(void);
 void OVP_SetThreshold(uint32_t vbus_max_mv);
 uint8_t get_hw_version(void);
 const char* FW_Version(void);  /* firmware version string (defined in cli.cpp) */
@@ -209,6 +228,28 @@ void       Timer_Stop(void);
 
 /* OVP voltage divider ratio (V_SENSE resistor network on G4 board) */
 #define OVP_DIVIDER_RATIO (2.2f / (100.0f + 2.2f))
+
+/* [FIX 2026-11-15] Diagnostics breadcrumb — TAMP backup registers (survive
+ * every system reset; cleared only when VDD drains). BKP4R is the output-on
+ * breadcrumb (main.c). The bootloader uses no backup registers (its mailbox is
+ * the last 16 bytes of SRAM). Shared by main.c and the fault handlers in
+ * stm32g4xx_it.c. */
+#define DIAG_BKP_MAGIC_REG   (TAMP->BKP5R)   /* validity marker               */
+#define DIAG_BKP_BOOTS_REG   (TAMP->BKP6R)   /* app boot counter              */
+#define DIAG_BKP_STAGE_REG   (TAMP->BKP7R)   /* [7:0] stage, bit8 crash-reset */
+#define DIAG_BKP_PC_REG      (TAMP->BKP8R)   /* last CPU fault: stacked PC    */
+#define DIAG_BKP_LR_REG      (TAMP->BKP9R)   /* last CPU fault: stacked LR    */
+#define DIAG_BKP_CFSR_REG    (TAMP->BKP10R)  /* last CPU fault: SCB->CFSR     */
+#define DIAG_BKP_HFSR_REG    (TAMP->BKP11R)  /* last CPU fault: SCB->HFSR     */
+#define DIAG_BKP_FAULT_REG   (TAMP->BKP12R)  /* [31:24] type, [23:0] count    */
+#define DIAG_BKP_NMI_REG     (TAMP->BKP13R)  /* [15:0] BL mailbox arms, [31:16] settings ECC erases */
+#define DIAG_BKP_MAGIC       0xD1A60001u
+#define DIAG_STAGE_CRASH_BIT 0x100u          /* set by fault/error handlers before reset */
+#define DIAG_FAULT_HARD      1U
+#define DIAG_FAULT_MEM       2U
+#define DIAG_FAULT_BUS       3U
+#define DIAG_FAULT_USAGE     4U
+#define DIAG_FAULT_ERROR     5U              /* Error_Handler() */
 
 /* USER CODE END Private defines */
 
