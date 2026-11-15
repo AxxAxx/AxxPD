@@ -1428,6 +1428,11 @@ void PE::init() {
     port.rdo_contracted = 0;
     port.rdo_to_request = 0;
     port.revision = MaxSupportedRevision;
+    // [AxxPD fix 2026-11-15 review] pe_flags.clear_all() above also wiped
+    // EPR_AUTO_ENTER_DISABLED; on a runtime re-attach pdsink's auto-EPR could
+    // fire before cli_poll re-pins it (Anker A2697 poison case). Re-pin here,
+    // as Transition_to_default already does.
+    port.pe_flags.set(PE_FLAG::EPR_AUTO_ENTER_DISABLED);
     active_dpm_request = DPM_REQUEST_FLAG::NONE;
     port.timers.stop_range(PD_TIMERS_RANGE::PE);
     change_state(PE_SNK_Startup);

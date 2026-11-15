@@ -130,6 +130,7 @@ void Output_Disable(void);
 extern volatile uint8_t g_output_enabled;
 /* g_hw_fault / g_fault_source already declared in the extern "C" block above */
 uint8_t CDC_RxTakeOverflow(void);   /* usbd_cdc_if.c [FIX 2026-11-15] */
+uint8_t Ocp_RetryPending(void);     /* main.c — OCP soft-start retry gap in progress */
 }
 
 /* [FIX 2026-11-15] Reset/crash diagnostics line for the 'diag' command. The
@@ -760,7 +761,9 @@ static void do_idn() { out(IDN_STRING); outln(); }
 static void flush_settings_before_reset() {
     if (g_output_enabled) { Output_Disable(); g_output_enabled = 0; }
     last_save_flush();
-    Settings_SaveImmediate();
+    // [FIX 2026-11-15 review] no blocking page write in EPR (missed GoodCRC /
+    // KeepAlive right before reset); dfu/fwup already guarantee SPR.
+    if (!(s_pe && s_pe->is_in_epr_mode())) Settings_SaveImmediate();
 }
 
 static void do_reboot() {
@@ -921,7 +924,7 @@ static void do_fwup() {
         LCD_Fill(0, 0, 319, 171, bg);
         LCD_PutStr(60, 40, (const char*)"FIRMWARE UPDATE MODE", FONT_arial_17X18, ac, bg);
         LCD_PutStr(30, 75, (const char*)"Flash from the web dashboard", FONT_arial_17X18, fg, bg);
-        LCD_PutStr(30, 100, (const char*)"Power-cycle to abort", FONT_arial_17X18, fg, bg);
+        LCD_PutStr(30, 100, (const char*)"Auto-exits in 30 s", FONT_arial_17X18, fg, bg);   /* [FIX 2026-11-15] BL idle exit */
         #undef FW_C
     }
 
@@ -1202,7 +1205,7 @@ static void selftest_tick() {
     if ((selftest_state == SelftestState::REQUEST ||
          selftest_state == SelftestState::WAIT_CONTRACT ||
          selftest_state == SelftestState::NEXT) &&
-        (g_hw_fault || !g_output_enabled)) {
+        (g_hw_fault || (!g_output_enabled && !Ocp_RetryPending()))) {   /* [review] a soft-start retry gap is not 'off' */
         out(g_hw_fault ? "\r\nself-test ABORTED: fault latched\r\n"
                        : "\r\nself-test ABORTED: output switched off\r\n");
         selftest_state = SelftestState::REPORT;
@@ -3791,6 +3794,13 @@ void cli_poll() {
                 line_len = 0;
                 out("ERR line too long - discarded\r\n");
                 err_push(-223, "Too much data");
+            } else if (CDC_RxTakeOverflow()) {
+                // [FIX 2026-11-15 review] ring overflowed while a command ran:
+                // this line may be spliced across the drop point — discard.
+                while (CDC_RxGetByte() >= 0) {}
+                line_len = 0;
+                out("ERR input overrun - line(s) discarded\r\n");
+                err_push(-363, "Input buffer overrun");
             } else if (line_len > 0) {
                 line_buf[line_len] = 0;
                 dispatch(line_buf);

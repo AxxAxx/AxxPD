@@ -489,7 +489,11 @@ extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
             uint32_t type = (pdo >> 30) & 0x3;
             uint32_t sub  = (pdo >> 28) & 0x3;
             if (type == 0) {
-                if (((pdo >> 10) & 0x3FF) * 50 == mv) exact_fixed = true;
+                /* [FIX 2026-11-15 review] exact voltage AND enough current —
+                 * otherwise trigger_variant(FIXED) would fall back to PDO1 (5 V)
+                 * where trigger_any/AVS used to pick a PPS/AVS that fits. */
+                if (((pdo >> 10) & 0x3FF) * 50 == mv &&
+                    (ma == 0 || ma <= (pdo & 0x3FF) * 10)) exact_fixed = true;
             } else if (type == 3 && sub == 0) {
                 uint32_t hi = ((pdo >> 17) & 0xFF) * 100;
                 if (hi > pps_max) pps_max = hi;

@@ -81,6 +81,7 @@ void Output_Disable(void);
 void OVP_CompConfirmTick(void);  /* COMP1 OVP confirm-before-latch (called by Fault_ConfirmTick) */
 void Fault_ConfirmTick(void);
 void Fault_SuppressFor(uint32_t ms);   /* extend (never shorten) the fault-suppression window */
+void Fault_SuppressExact(uint32_t ms); /* set the window to exactly now+ms (enable / retry re-arm) */
 void Fault_Clear(void);                /* acknowledge/clear a latched fault (CLI clear, UI ack) */
 void Output_Disable_ISR(void);  /* ISR-safe: GPIO+bleed only, defers flash save */
 

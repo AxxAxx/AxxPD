@@ -101,6 +101,11 @@ def open_port(port, timeout_s=15.0):
     last_err = None
     while time.monotonic() < deadline:
         dev = port or find_port()
+        if port and port not in find_ports():
+            # Pinned name gone (e.g. Linux ttyACM renumbered after the reset):
+            # fall back only if exactly one AxxPD port exists.
+            others = find_ports()
+            dev = others[0] if len(others) == 1 else None
         if dev:
             try:
                 s = serial.Serial(dev, 115200, timeout=0.1, write_timeout=2)

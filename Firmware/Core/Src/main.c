@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "stm32g4xx_ll_adc.h"   /* [FIX 2026-11-15] LL_ADC_REG_StartConversion */
 #include "usb_device.h"
 #include "board_config.h"   /* per-board hardware config: shunt value, INA310 fitted */
 
@@ -94,6 +95,7 @@ volatile uint8_t  g_usb_initialized = 0;
 static volatile uint8_t  ocp_retry_count   = 0;    /* retries attempted so far */
 static volatile uint32_t ocp_retry_tick    = 0;    /* tick when last OCP trip occurred */
 static volatile uint8_t  ocp_retry_pending = 0;    /* 1 = waiting to re-enable output */
+uint8_t Ocp_RetryPending(void) { return ocp_retry_pending; }   /* [FIX 2026-11-15] for the CLI self-test */
 /* Retuned 2026-10-09 (was DELAY 200 / SUPPRESS 500, enable window 1000): a
  * hardware-latched LTC4368 FLT inside a suppression window is only DISCOVERED
  * when the window closes, so long windows delayed each retry until the load
@@ -539,10 +541,16 @@ static void boot_restore_lowest(void)
  * ---------------------------------------------------------------------------*/
 static void iwdg_start(void)
 {
+    /* [FIX 2026-11-15 review] RM0440 order: start (also starts LSI), unlock,
+     * program, wait for the LSI-domain update (bounded), then reload so the
+     * very first period is the programmed 5 s (the bootloader may have left
+     * the IWDG running with its own 32 s config). */
+    IWDG->KR  = 0xCCCCU;   /* start */
     IWDG->KR  = 0x5555U;   /* unlock */
     IWDG->PR  = 4U;        /* /64 prescaler */
     IWDG->RLR = 2500U;     /* 2500 * (64/32000) = 5.0 s */
-    IWDG->KR  = 0xCCCCU;   /* start */
+    for (uint32_t i = 0U; i < 200000U && IWDG->SR != 0U; i++) { __NOP(); }
+    IWDG->KR  = 0xAAAAU;   /* reload with the new RLR */
 }
 
 /* ---------------------------------------------------------------------------
@@ -579,7 +587,7 @@ int Diag_Format(char *buf, int len)
     int n = snprintf(buf, (size_t)len,
                      "rst=%s%s boots=%lu stage=%u fault=%lu nfault=%lu "
                      "fault_pc=0x%08lX lr=0x%08lX cfsr=0x%08lX hfsr=0x%08lX "
-                     "bl_mbox=%lu ecc_set=%lu",
+                     "bl_mbox=%lu ecc_set=%lu vin=%ld",
                      rst, g_diag_prev_crash ? "(crash)" : "",
                      (unsigned long)(valid ? DIAG_BKP_BOOTS_REG : 0U),
                      (unsigned)g_diag_prev_stage,
@@ -588,7 +596,8 @@ int Diag_Format(char *buf, int len)
                      (unsigned long)(valid ? DIAG_BKP_LR_REG : 0U),
                      (unsigned long)(valid ? DIAG_BKP_CFSR_REG : 0U),
                      (unsigned long)(valid ? DIAG_BKP_HFSR_REG : 0U),
-                     (unsigned long)(nmireg & 0xFFFFU), (unsigned long)(nmireg >> 16));
+                     (unsigned long)(nmireg & 0xFFFFU), (unsigned long)(nmireg >> 16),
+                     (long)(int32_t)Vbus_InputMv());   /* -1 = ADC not running */
     if (n < 0) return 0;
     return (n >= len) ? (len - 1) : n;
 }
@@ -608,7 +617,7 @@ static volatile uint8_t s_vbus_adc_running = 0U;
 
 uint32_t Vbus_InputMv(void)
 {
-    if (!s_vbus_adc_running || (ADC3->CR & ADC_CR_ADSTART) == 0U) return 0xFFFFFFFFU;
+    if (!s_vbus_adc_running) return 0xFFFFFFFFU;
     uint32_t raw = ADC3->DR & 0xFFFU;
     /* mV = raw/4095 * 3300 mV / (2.2/102.2) — VDDA = 3.3 V (same reference
      * assumption as OVP_SetThreshold). */
@@ -638,9 +647,12 @@ static void fault_latch(uint8_t source, uint16_t mv, uint16_t ma)
 {
     /* First cause wins: several software checks run in one pass and used to
      * overwrite each other's source and log the same event twice. */
-    if (g_hw_fault) { if (g_output_enabled) Output_Disable(); return; }
-    g_hw_fault = 1;
-    g_fault_source = source;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();                       /* atomic test-and-set vs fault ISRs */
+    uint8_t already = g_hw_fault;
+    if (!already) { g_hw_fault = 1; g_fault_source = source; }
+    __set_PRIMASK(primask);
+    if (already) { if (g_output_enabled) Output_Disable(); return; }
     Output_Disable();
     g_fault_pending_beep = 1;
     FaultLog_Push(source, mv, ma);
@@ -669,7 +681,19 @@ static uint8_t boot_request_pending(void) { return (s_bootreq_state == 1U) ? 1U 
 
 /* Any user-initiated voltage change ends the boot verification so the retry
  * can never override the user's newer choice. */
-void Boot_PdoRequestCancel(void) { if (s_bootreq_state == 1U) s_bootreq_state = 2U; }
+static uint8_t  s_bootreq_user_cancel = 0U;
+static uint32_t s_bootreq_holdoff = 0U;
+void Boot_PdoRequestCancel(void) { s_bootreq_user_cancel = 1U; if (s_bootreq_state == 1U) s_bootreq_state = 2U; }
+
+/* Re-check the boot pick after auto-EPR (unless the user changed voltage since). */
+static void boot_request_reverify(uint32_t now) {
+    if (s_bootreq_state == 2U && !s_bootreq_user_cancel && s_bootreq_mv >= 3300U) {
+        s_bootreq_state = 1U;
+        s_bootreq_tries = 1U;     /* verify first; re-issue only if it drifted */
+        s_bootreq_t     = now;
+        s_bootreq_holdoff = now + 2500U;   /* let the EPR entry (and any soft reset) finish */
+    }
+}
 
 static void boot_request_issue(void)
 {
@@ -701,10 +725,12 @@ static void boot_request_service(uint32_t now)
         s_bootreq_state = 1U;
         s_bootreq_tries = 1U;
         s_bootreq_t     = now;
+        s_bootreq_holdoff = now;
         boot_request_issue();
         return;
     }
     if (s_bootreq_state != 1U) return;
+    if ((int32_t)(now - s_bootreq_holdoff) < 0) return;   /* reverify hold-off */
 
     if (axxpd_get_active_pdo_index() > 0U) {
         uint32_t nv  = (uint32_t)(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
@@ -983,7 +1009,12 @@ int main(void)
    * needs EPR (index >= 8 — only listable once EPR was up) the boot request
    * below drives EPR entry for that PDO. EPR caps can still be reached later
    * by selecting an EPR voltage manually. */
-  if (g_boot_pdo > 0U && BootSelector_UserPicked()) {
+  /* [FIX 2026-11-15 review] Skip auto-EPR only when EPR is ALREADY up at
+   * selector exit. Otherwise a quick SPR pick would hide 28/36/48 V for the
+   * whole session; auto-EPR still runs at boot+3 s and the boot-request
+   * verifier is re-armed then (Boot_PdoReverify) so the pick is restored if
+   * the EPR entry disturbed the contract. */
+  if (g_boot_pdo > 0U && BootSelector_UserPicked() && axxpd_is_epr_active()) {
       g_epr_boot_phase = 2;   /* an unattended 10 s auto-select (always the
                                * first PDO, 5 V) keeps the pre-existing auto-EPR
                                * so EPR PDOs still get listed */
@@ -1085,6 +1116,7 @@ int main(void)
               /* Single retry at 3s if boot_selector's 1s attempt failed */
               axxpd_enable_epr();
               g_epr_boot_phase = 1;
+              boot_request_reverify(now);   /* [FIX 2026-11-15 review] */
           } else if ((now - boot_tick) >= 5000U) {
               g_epr_boot_phase = 2;
               /* Don't give up on EPR while a "Restore last V/I" is still waiting
@@ -1603,7 +1635,7 @@ int main(void)
            * FRESH tick for the suppression window (the loop-top `now` may be stale
            * enough to expire it before SHDN rises, letting the inrush trip). */
           if (ocp_retry_pending && !g_hw_fault) {
-              Fault_SuppressFor(OCP_RETRY_SUPPRESS_MS);
+              Fault_SuppressExact(OCP_RETRY_SUPPRESS_MS);   /* exact, see Output_Enable */
               ocp_retry_pending = 0;
               ocp_retry_count++;
               HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
@@ -1990,7 +2022,7 @@ static void MX_ADC3_Init(void)
   hadc3.Init.ScanConvMode = ADC_SCAN_DISABLE;
   hadc3.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   hadc3.Init.LowPowerAutoWait = DISABLE;
-  hadc3.Init.ContinuousConvMode = ENABLE;   /* [FIX 2026-11-15] free-running for Vbus_InputMv */
+  hadc3.Init.ContinuousConvMode = DISABLE;  /* [FIX 2026-11-15 review] one conversion per ms, started from SysTick (Vbus_SampleTick) — not free-running on the COMP1 pin */
   hadc3.Init.NbrOfConversion = 1;
   hadc3.Init.DiscontinuousConvMode = DISABLE;
   hadc3.Init.ExternalTrigConv = ADC_SOFTWARE_START;
@@ -2654,6 +2686,14 @@ void Fault_SuppressFor(uint32_t ms) {
     __set_PRIMASK(primask);
 }
 
+/* Set the window to exactly now+ms (Output_Enable / OCP retry re-arm only). */
+void Fault_SuppressExact(uint32_t ms) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    g_fault_suppress_until = HAL_GetTick() + ms;
+    __set_PRIMASK(primask);
+}
+
 void Fault_Clear(void) {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
@@ -2676,7 +2716,10 @@ void Output_Enable(void) {
      * gap matches the later ones (retuned 2026-10-09, was 1000U; a latched FLT
      * is only discovered when this closes, see OCP retry comments). PDO
      * transitions keep their own longer windows (axxpd_main/cli). */
-    Fault_SuppressFor(OCP_RETRY_SUPPRESS_MS);
+    /* [FIX 2026-11-15 review] EXACT window (may truncate a running PDO window,
+     * as the pre-audit code did): a longer window would leave SW OCP blind and
+     * discover a latched FLT late (see 2026-10-09 retune). */
+    Fault_SuppressExact(OCP_RETRY_SUPPRESS_MS);
     g_hw_fault = 0;
     g_fault_source = FAULT_NONE;
     ocp_retry_count = 0;
@@ -2978,6 +3021,10 @@ static void tpd_flt_confirm_tick(uint32_t now) {   /* IRQs masked by caller */
 
 /* SysTick (1 ms) entry for both confirm-before-latch paths. */
 void Fault_ConfirmTick(void) {
+    /* [FIX 2026-11-15 review] Vbus_InputMv sampling: start one ADC3 conversion
+     * per 1 ms tick (LL masks the rs-type CR bits). */
+    if (s_vbus_adc_running && (ADC3->CR & ADC_CR_ADSTART) == 0U)
+        LL_ADC_REG_StartConversion(ADC3);
     {   /* suppression-deadline wrap guard (see Fault_SuppressFor) */
         uint32_t primask = __get_PRIMASK();
         __disable_irq();

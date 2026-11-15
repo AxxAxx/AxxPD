@@ -11,7 +11,44 @@ to `reboot` first.
 
 ---
 
-## ESD enclosure-touch fix (2026-11-15) — newest
+## Audit fix batch (2026-11-15) — newest
+
+Two Fable audits (full firmware + "freeze after PDO select") → ~30 fixes, implemented by three
+parallel agents (bootloader / PD+CLI / core), merged, then reviewed by two independent reviewers
+(no criticals; all Important items fixed). App flashed + self-test 44/47 (same as the pre-change
+baseline on this SPR-only charger — see below). **Bootloader changes are built but NOT flashed**
+(need SWD; the USB updater only replaces the app).
+- **Freeze suspects fixed:** bootloader no longer parks forever after a mailbox entry (30 s idle
+  exit if no erase started; `bl_flash_dirty`); EPR fast-retry no longer forces a 5 V target
+  (single `cli_request_epr_entry()`, capped escalation, `Output_Disable` before
+  `error_recovery`); boot PDO request verified + retried (`boot_request_service`, re-verified
+  after auto-EPR); `CDC_Transmit_Blocking` never blocks in ISR context (copies into a static
+  buffer). Auto-EPR is skipped after a selector pick only if EPR is already up.
+- **Diagnostics:** `diag` CLI (TAMP BKP5–13: reset cause, boots, boot stage, crash PC/LR/CFSR,
+  NMI mailbox count, `vin`). Fault handlers are naked stubs → dedicated 512 B fault stack →
+  `diag_fault_entry` (output off first). IWDG 5 s now starts right after `HAL_Init`.
+- **Contract loss (audit Critical):** pdsink clears `rdo_contracted` on hard reset / detach /
+  init; `is_vbus_ok()` uses `Vbus_InputMv()` (ADC3 on V_SENSE, one conversion per SysTick,
+  ≥2.5 V present, 25 ms debounce, 2.5 s hard-reset grace). Contract loss → output OFF.
+  Bench: this charger hard-resets on PPS 3.3 V → output now turns off (old fw silently stayed on
+  at the 5 V fallback). Data-port-powered unplug test still TODO.
+- **Protection:** `Fault_SuppressFor` (extend-only, wrap-guarded) for PDO transitions;
+  `Fault_SuppressExact` for Output_Enable/OCP retry (keeps the 100 ms window); bounded
+  continuous suppression (3 s cap); `fault_latch()/fault_latch_isr()` helpers (atomic first
+  cause); INA228 config check/restore ~1 Hz + ALERT level poll; VOUT_LOST dead-open on PPS/AVS
+  (after 1 s stable contract); OCP CC helper (min(user, 1.15×I)); unsigned cooldowns.
+- **Other:** settings write verify+retry + per-field range check + `layout_ver`; fault beep full
+  320 ms; PWR OFF allowed when UI locked; boot selector tracks PDO identity; UI/CLI self-tests
+  use guarded enable + abort; Fixed PDO preferred over AVS (only if its current fits);
+  `fwup.py` pins the port + verifies `*IDN?`; dashboard text for the 30 s BL idle exit.
+- **Deferred:** settings journal (power-loss during save still resets settings, now verified
+  + counted), full `renegotiate()` refactor, UI OCP menu edit doesn't re-apply a PPS CC limit,
+  UART CLI over-long line, LCD per-string cache.
+- **Hardware tests still needed:** bootloader (SWD flash, fwup with host killed → app in ~30 s),
+  EPR charger (boot pick SPR/EPR, `set 28`, escalation cap), data-port-powered charger unplug,
+  forced crash → `diag`, settings survive flash/power-cycle, piezo test with ADC sampling.
+
+## ESD enclosure-touch fix (2026-11-15)
 
 Symptom: touching the metal enclosure after walking on carpet latched the output off. Reproduced
 and captured over CLI: **`COMP1_OVP`** and **`TPD4S480`** — both ISRs latched on a single edge.

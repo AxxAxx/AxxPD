@@ -214,7 +214,7 @@ def tol_bounds(expected_v, mode):
     return expected_v - TOL_AVS_MV / 1000, expected_v + TOL_AVS_MV / 1000
 
 
-def request_and_measure(ser, cmd, expected_v, mode):
+def request_and_measure(ser, cmd, expected_v, mode, keep_on=False):
     drain(ser)
     send(ser, cmd)
     read_until(ser, CONTRACT_RE, CONTRACT_TIMEOUT_S)
@@ -223,7 +223,14 @@ def request_and_measure(ser, cmd, expected_v, mode):
     if v is None:
         return None, False, "no measurement"
     lo, hi = tol_bounds(expected_v, mode)
-    return v, (lo <= v <= hi), f"want {lo:.3f}-{hi:.3f} V"
+    want = f"want {lo:.3f}-{hi:.3f} V"
+    if keep_on and v < 1.0:
+        # Firmware turns the output OFF when the PD contract is lost (charger
+        # hard reset / detach). Report it, then re-enable for the next steps so
+        # one charger-side reset doesn't cascade into every later step failing.
+        want += "; output switched off (PD contract lost - charger reset?)"
+        send(ser, "on"); time.sleep(OUTPUT_COOLDOWN_S)
+    return v, (lo <= v <= hi), want
 
 # --------------------------------------------------------------------------- #
 # Test groups
@@ -295,7 +302,7 @@ def test_voltage_sweep(ser, pdos, n_random):
     plan = build_plan(pdos)
 
     for label, cmd, ev, mode in plan:
-        v, ok, want = request_and_measure(ser, cmd, ev, mode)
+        v, ok, want = request_and_measure(ser, cmd, ev, mode, keep_on=True)
         if v is None:
             record(label, False, "no measurement", req_v=ev)
         else:
@@ -317,7 +324,7 @@ def test_voltage_sweep(ser, pdos, n_random):
             v = round(random.uniform(p["v_min"], p["v_max"]), 2); cmd = f"setpps {v}"; mode = "pps"
         else:
             v = round(random.uniform(p["v_min"], p["v_max"]), 1); cmd = f"setavs {v}"; mode = "avs"
-        mv, ok, want = request_and_measure(ser, cmd, v, mode)
+        mv, ok, want = request_and_measure(ser, cmd, v, mode, keep_on=True)
         if mv is None:
             record(f"Random {v:.2f}V ({mode})", False, "no measurement", req_v=v)
         else:

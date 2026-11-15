@@ -193,10 +193,11 @@ When enabled, every sent/received PD message (except GoodCRC) is emitted as an u
 
 | Command | Description |
 |---------|-------------|
-| `selftest` (alias `test`) | Walk all advertised PDOs and report pass/fail per step |
-| `reboot` | Full MCU reset (NVIC) |
-| `fwup` (aliases `fwupd`, `bootloader`) | Step down to 5 V, then enter the custom AxxPD bootloader for a USB firmware update via the web dashboard or `Tools/axxpd_fwup.py`. Replies `+FWUP` and resets, or `-FWUP <reason>` if it cannot reach a 5 V contract. Once the sink has entered EPR mode it cannot step back out on its own (no sink-initiated EPR exit in the PD stack), so `fwup` refuses even at a 5 V contract — `reboot` first (or replug the charger); `axxpd_fwup.py` does this automatically |
-| `dfu` | Jump to the STM32 ROM (system memory) DFU bootloader for recovery via USB DFU / USART1. Power cycle or reset to return to AxxPD |
+| `selftest` (alias `test`) | Walk all advertised PDOs and report pass/fail per step. The confirm (`OK`) must be on its own line; aborts on any fault or if the output is switched off |
+| `diag` | One line of reset/crash diagnostics from backup registers: `rst=<flags>[(crash)] boots=N stage=<last boot stage of previous boot> fault=<type> nfault=N fault_pc lr cfsr hfsr bl_mbox=N ecc_set=N vin=<charger VBUS mV, -1 = n/a>`. Stages: 1 pre-PD, 2 PD done, 3 clock switched, 4 selector, 5 settle done, 6 main loop |
+| `reboot` | Turns the output off, flushes pending settings (skipped in EPR), then full MCU reset (NVIC) |
+| `fwup` (aliases `fwupd`, `bootloader`) | Step down to 5 V, then enter the custom AxxPD bootloader for a USB firmware update via the web dashboard or `Tools/axxpd_fwup.py`. Replies `+FWUP` and resets, or `-FWUP <reason>` if it cannot reach a 5 V contract. If no host talks to the bootloader for 30 s (and no erase has started) it resets back into the app. Once the sink has entered EPR mode it cannot step back out on its own (no sink-initiated EPR exit in the PD stack), so `fwup` refuses even at a 5 V contract — `reboot` first (or replug the charger); `axxpd_fwup.py` does this automatically |
+| `dfu` | Jump to the STM32 ROM (system memory) DFU bootloader for recovery via USB DFU / USART1. Refused while the output is on or in EPR. Power cycle or reset to return to AxxPD |
 | `trace on\|off` | Enable/disable diagnostic prints ([CC]/[RX]/[TX]/[UCPD] + PE state trace / `#EVT PE_STATE`). `trace` alone queries the state |
 | `stat` | Dump UCPD ISR counters (TX ok/fail/requests, RX msgend/err/ovr/etc.) |
 
@@ -388,3 +389,11 @@ ser.write(b'stream off\r\n')
 ```
 mode pps; set 9V 2A; *WAI; meas
 ```
+
+### Behaviour notes (2026-11-15)
+
+- **Contract loss turns the output OFF.** A charger hard reset or detach clears the PD contract (`#EVT CONTRACT NONE`) and the firmware switches the output off; re-enable with `on`. Charger-side VBUS is sensed on V_SENSE (`vin=` in `diag`).
+- `epr` is refused when the source does not advertise EPR; EPR entry retries keep the current target and give up after 2 recoveries with `#EVT EPR_FAILED`.
+- Refused while the output is on: `ina228`, `lcdtest`, `buzzsweep`, `dfu`. `*WAI` waits at most 300 ms while the output is on.
+- `on` while already on is a no-op. Input overrun / over-long lines are discarded (`ERR input overrun`, -363 / `ERR line too long`, -223), never executed truncated.
+- `setpps V I` arms OCP at min(user OCP, 1.15 × I); the CC limit is dropped on the next request or when leaving PPS.

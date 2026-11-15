@@ -99,6 +99,8 @@ void diag_fault_entry(const uint32_t *frame, uint32_t type)
 
 /* Naked stubs (basic asm only, as GCC requires in naked functions): pick the
  * active stack pointer and tail-call the C handler. n = literal DIAG_FAULT_*. */
+/* [FIX 2026-11-15 review] dedicated fault stack used by DIAG_FAULT_STUB. */
+__attribute__((aligned(8), used)) uint32_t g_fault_stack[128];
 #define DIAG_FAULT_STUB(n)             \
   __asm volatile(                      \
     "tst lr, #4         \n"            \
@@ -106,6 +108,14 @@ void diag_fault_entry(const uint32_t *frame, uint32_t type)
     "mrseq r0, msp      \n"            \
     "mrsne r0, psp      \n"            \
     "movs r1, #" #n "   \n"            \
+    /* [FIX 2026-11-15 review] switch to a dedicated 512 B fault stack     \
+     * before any C code: a stack-overflow fault must not re-fault on the  \
+     * first push (lockup = output ON until IWDG), and a separate area can \
+     * never overwrite the crash frame (r0) diag_fault_entry still reads. */ \
+    "movw r2, #:lower16:g_fault_stack \n" \
+    "movt r2, #:upper16:g_fault_stack \n" \
+    "add r2, r2, #512   \n"            \
+    "msr msp, r2        \n"            \
     "b diag_fault_entry \n")
 
 /* USER CODE END 0 */
