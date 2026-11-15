@@ -1849,7 +1849,7 @@ async function fwFail(e) {
     return;
   }
   fwLog(fwStep + ': ' + e.message, true);
-  fwSetPhase('Update failed at ' + fwStep + ': ' + e.message + ' — the device stays in update mode; click Retry.', null);
+  fwSetPhase('Update failed at ' + fwStep + ': ' + e.message + ' — click Retry within ~30 s. If flashing had not started, the device returns to its current firmware after ~30 s without host activity (then reconnect and start again); after an interrupted flash it stays in update mode until a successful update.', null);
   // Keep updaterActive set: the device is in bootloader mode, the normal
   // dashboard cannot talk to it. Retry resumes; Cancel releases the UI.
   fwUiBusy(false);
