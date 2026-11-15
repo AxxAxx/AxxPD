@@ -120,8 +120,15 @@ extern "C" {
 void Output_Enable(void);
 void Output_Disable(void);
 extern volatile uint8_t g_output_enabled;
-extern volatile uint32_t g_fault_suppress_until;
 /* g_hw_fault / g_fault_source already declared in the extern "C" block above */
+uint8_t CDC_RxTakeOverflow(void);   /* usbd_cdc_if.c [FIX 2026-11-15] */
+}
+
+/* [FIX 2026-11-15] Reset/crash diagnostics line for the 'diag' command. The
+ * strong definition lives in main.c (Core); this weak fallback keeps the CLI
+ * linkable on its own. */
+extern "C" __attribute__((weak)) int Diag_Format(char *buf, int len) {
+    return snprintf(buf, (size_t)len, "diag: n/a");
 }
 
 /* TX-stall watchdog: CDC_Transmit_Blocking() spins for its full timeout when
@@ -180,6 +187,7 @@ static UcpdDriver* s_driver = nullptr;
 static constexpr size_t CLI_LINE_MAX = 128;
 static char     line_buf[CLI_LINE_MAX];
 static size_t   line_len = 0;
+static bool     line_overflow = false;  // [FIX 2026-11-15] current line exceeded / lost bytes
 
 // Programmed (target) values — the last values set via :SOUR:VOLT / :CURR.
 // These feed pdsink's DPM trigger on every apply. Initialised to 5 V / 0 A so
@@ -197,8 +205,6 @@ static SourceMode source_mode = SourceMode::AUTO;
 // the user hasn't explicitly enabled EPR.
 static bool user_wants_epr = false;  /* EPR on demand — auto-entry conflicts with boot PDO change */
 
-void cli_set_epr_intent(bool enable) { user_wants_epr = enable; }
-
 // EPR failure tracking — counts rapid EPR-enter/lose cycles for ErrorRecovery.
 static uint32_t epr_quick_fail_count = 0;
 
@@ -213,6 +219,50 @@ static uint32_t epr_quick_fail_count = 0;
 // cannot cause enter/lose cycling), and setting an already-set flag is a no-op.
 static uint32_t epr_fast_retry_ms    = 0;   // tick of the last (re)issue
 static uint8_t  epr_fast_retry_count = 0;   // fast retries used this request
+
+// [FIX 2026-11-15] Slow escalation (Pattern B / quick-fail) state. Each
+// ErrorRecovery drops Rd -> the source removes VBUS -> with a load attached the
+// unit browns out, so it is capped per EPR request (was: every 30 s forever).
+static constexpr uint8_t EPR_ESCALATION_MAX = 2;
+static uint8_t  epr_escalations   = 0;     // ErrorRecoveries used this request
+static uint32_t epr_want_since_ms = 0;     // Pattern B stuck timer start
+
+// [FIX 2026-11-15] Setting the intent (re)starts the retry machinery. Before,
+// epr_fast_retry_ms stayed 0 for callers outside the CLI (boot selector, UI),
+// so the first "retry" fired immediately — and it re-primed a 5 V target.
+void cli_set_epr_intent(bool enable) {
+    if (enable) {
+        uint32_t now = HAL_GetTick();
+        epr_quick_fail_count = 0;
+        epr_fast_retry_ms    = now;   // first re-issue EPR_FAST_RETRY_MS from now
+        epr_fast_retry_count = 0;
+        epr_escalations      = 0;
+        epr_want_since_ms    = now;
+    }
+    user_wants_epr = enable;
+}
+
+static bool src_epr_capable() {
+    return s_port && !s_port->source_caps.empty() &&
+           ((s_port->source_caps[0] >> 23) & 1) != 0;
+}
+
+// Issue (or re-issue) EPR_MODE_ENTRY. Deliberately does NOT touch the DPM
+// target: after entry the EPR caps are evaluated against whatever the user
+// last requested (pdsink holds it in the DPM trigger), so a retry can never
+// replace the user's choice. Setting an already-set flag is a no-op, and the
+// PE ignores the request if EPR is already active.
+static void epr_issue_entry() {
+    s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
+    s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+}
+
+bool cli_request_epr_entry() {
+    if (!src_epr_capable()) return false;
+    cli_set_epr_intent(true);
+    epr_issue_entry();
+    return true;
+}
 
 // NOTE: An older "deferred setpdo" mechanism lived here — it armed an EPR
 // slot request and waited for IN_EPR_MODE to settle before firing. It was
@@ -537,8 +587,46 @@ static void last_save_flush() {
     Settings_SaveLastSettings(last_save_mv, last_save_ma);
 }
 
+// -----------------------------------------------------------------------------
+// [FIX 2026-11-15] INA228 software-OCP arming — single helper for all paths.
+// The armed limit is always min(user OCP setting, PPS CC limit). The PPS CC
+// override (setpps V I) used to arm 1.15*I even when that exceeded the user's
+// OCP, and nothing restored the user limit when the contract later left PPS.
+// -----------------------------------------------------------------------------
+static uint32_t s_cc_ocp_ma   = 0;      // PPS CC override incl. margin, 0 = none
+static bool     s_cc_ocp_seen = false;  // the PPS contract has landed since arming
+
+static void ocp_rearm() {
+    uint32_t ma = Settings_GetOcpMa();
+    if (s_cc_ocp_ma != 0 && s_cc_ocp_ma < ma) ma = s_cc_ocp_ma;
+    INA228_SetAlertOverCurrent(&g_ina, (float)ma / 1000.0f);
+}
+
+// cc_ma = 0 clears the override (user OCP), else arms min(user, 1.15 * cc_ma).
+static void ocp_set_cc(uint32_t cc_ma) {
+    s_cc_ocp_ma   = cc_ma ? (cc_ma * 115U) / 100U : 0U;
+    s_cc_ocp_seen = false;
+    ocp_rearm();
+}
+
+void cli_on_power_request() {
+    if (s_cc_ocp_ma != 0) ocp_set_cc(0);   // only touch the INA228 when needed
+}
+
+// Called from cli_poll(): drop the CC override once the contract has left PPS
+// (UI request, hard reset, renegotiation by the source, ...).
+static void ocp_cc_track() {
+    if (s_cc_ocp_ma == 0) return;
+    if (axxpd_is_pps_active()) { s_cc_ocp_seen = true; return; }
+    if (s_cc_ocp_seen) ocp_set_cc(0);
+}
+
 static void apply_source_target() {
     if (!s_dpm || !s_pe) return;
+    /* [FIX 2026-11-15] bounded suppression (skipped if redundant) + restore the
+     * user OCP. :SOUR:VOLT / set never armed a transition window before, unlike
+     * the UI path; both now share axxpd_prepare_transition(). */
+    axxpd_prepare_transition(target_mv, 0, 1000U);
     /* Park the user's voltage selection for "Restore last V/I"; committed by
      * cli_poll() once the setpoint stops changing (see last_save_flush). */
     if (target_mv >= 3300U) {
@@ -588,6 +676,7 @@ static const char* HELP_TEXT =
     "\r\n"
     "-- Mode ----------------------------------------------------------------\r\n"
     "  epr        enter EPR mode. Resets target to 5 V; use setpdo/setavs next.\r\n"
+    "             Refused if the source does not advertise EPR.\r\n"
     "  spr        leave EPR (PDO list shrinks back to 1-7)\r\n"
     "  rst        renegotiate to 5 V PDO1 and clear any pending setpdo/EPR triggers.\r\n"
     "             Stays in EPR if already entered; use 'spr' to leave EPR.\r\n"
@@ -603,6 +692,9 @@ static const char* HELP_TEXT =
     "             report. Auto-enters EPR if needed. Takes ~10-30 s; do not\r\n"
     "             have a load on VBUS during the run (rail jumps to all PDO\r\n"
     "             voltages in sequence).\r\n"
+    "             Confirm with 'OK' on its own line; aborts on any fault or\r\n"
+    "             if the output is switched off.\r\n"
+    "  diag       last reset cause / crash diagnostics (one line)\r\n"
     "  reboot     full MCU reset (NVIC). Returns to fresh boot state.\r\n"
     "  fwup       reboot into the AxxPD bootloader and flash new firmware from\r\n"
     "             the web dashboard (USB-C power stays up). Power-cycle to\r\n"
@@ -650,9 +742,22 @@ static void do_idn() { out(IDN_STRING); outln(); }
 
 // reboot — full MCU reset via NVIC. Returns to clean boot state.
 // SCPI alias: :SYST:REBOOT
+// [FIX 2026-11-15] Persist everything before a reset: the CLI's parked last
+// V/I AND any deferred/coalesced settings change (Settings_SaveDeferred /
+// EPR-deferred Settings_Save), which settings.c would otherwise only commit
+// seconds later — the reset used to lose them. settings.h has no "dirty"
+// query, so this is one unconditional page write per user-initiated reset
+// (~20-40 ms stall; acceptable right before a reset). Output goes off first
+// so protection isn't blind with a live output during the flash stall.
+static void flush_settings_before_reset() {
+    if (g_output_enabled) { Output_Disable(); g_output_enabled = 0; }
+    last_save_flush();
+    Settings_SaveImmediate();
+}
+
 static void do_reboot() {
     out("rebooting...\r\n");
-    last_save_flush();   // commit any parked last-V/I before the reset
+    flush_settings_before_reset();
     HAL_Delay(50);   // let the UART TX FIFO drain
     NVIC_SystemReset();
     while (1) {}     // unreachable
@@ -670,31 +775,50 @@ static void do_reboot() {
 //
 // SCPI alias: :SYST:DFU
 static void do_dfu() {
+    // System memory bootloader base on STM32G4
+    constexpr uint32_t BOOT_ADDR = 0x1FFF0000UL;
+
+    /* [FIX 2026-11-15] Refuse instead of silently cutting a live output, and
+     * refuse in EPR: the ROM bootloader has no PD stack, so the source drops
+     * an EPR rail shortly after the jump and the board browns out mid-DFU. */
+    if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return; }
+    if (s_pe && s_pe->is_in_epr_mode()) {
+        out("refused: in EPR mode - use 'reboot' first, then 'dfu' at 5 V SPR\r\n");
+        return;
+    }
+    /* [FIX 2026-11-15] Validate the ROM vector table BEFORE tearing anything
+     * down (the old check ran after HAL/clock de-init with IRQs off and then
+     * returned to the main loop in that broken state). */
+    if ((*reinterpret_cast<const volatile uint32_t*>(BOOT_ADDR) & 0xFFF00000UL) != 0x20000000UL) {
+        out("DFU: invalid bootloader vector table\r\n");
+        return;
+    }
+
     out("entering DFU bootloader (USB / USART1 / etc.) ...\r\n");
     out("Reset MCU or power cycle to return to AxxPD firmware.\r\n");
 
-    /* Safely disable output before jumping to bootloader */
-    if (g_output_enabled) {
-        Output_Disable();
-        g_output_enabled = 0;
-    }
-
-    last_save_flush();   /* commit any parked last-V/I before leaving the app */
+    flush_settings_before_reset();   /* last V/I + deferred settings */
 
     /* Stretch IWDG to its hardware maximum (4095 * 256 / 32 kHz ~= 32.8 s)
      * so the ROM bootloader doesn't get reset mid-firmware-update. The IWDG
      * cannot be stopped once started, so this is the longest uninterrupted
      * window a DFU flash can take — a full-image update over slow USART can
-     * approach it; USB DFU is comfortably inside. */
-    IWDG->KR  = 0x5555U;           /* unlock */
-    IWDG->PR  = 7U;                /* /256 prescaler */
-    IWDG->RLR = 0xFFFU;            /* max reload (4095) */
-    IWDG->KR  = 0xAAAAU;           /* refresh */
+     * approach it; USB DFU is comfortably inside.
+     * [FIX 2026-11-15] PR/RLR writes are ignored while a previous update is
+     * still in progress (SR.PVU/RVU) — wait for both to clear before AND after
+     * writing, so the new timeout is really in effect before we jump. */
+    {
+        uint32_t t0 = HAL_GetTick();
+        IWDG->KR = 0xAAAAU;                         /* fresh full period first */
+        IWDG->KR = 0x5555U;                         /* unlock */
+        while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) && (HAL_GetTick() - t0) < 100U) {}
+        IWDG->PR  = 7U;                             /* /256 prescaler */
+        IWDG->RLR = 0xFFFU;                         /* max reload (4095) */
+        while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) && (HAL_GetTick() - t0) < 200U) {}
+        IWDG->KR  = 0xAAAAU;                        /* refresh with the new reload */
+    }
 
     HAL_Delay(50);
-
-    // System memory bootloader base on STM32G4
-    constexpr uint32_t BOOT_ADDR = 0x1FFF0000UL;
 
     // Tear down everything we set up
     HAL_RCC_DeInit();
@@ -717,10 +841,11 @@ static void do_dfu() {
 
     // Bootloader's vector table: [0]=initial MSP, [1]=reset handler.
     uint32_t msp = *reinterpret_cast<const uint32_t*>(BOOT_ADDR);
-    // Validate MSP points to SRAM
+    // Re-check after teardown (validated above). If it is somehow bad now, the
+    // system is de-initialised with IRQs off — never return to the main loop
+    // in that state: reset instead. [FIX 2026-11-15]
     if ((msp & 0xFFF00000) != 0x20000000) {
-        out("DFU: invalid bootloader vector table\r\n");
-        return;
+        NVIC_SystemReset();
     }
     void (*reset_handler)(void) = reinterpret_cast<void(*)(void)>(
         *reinterpret_cast<const uint32_t*>(BOOT_ADDR + 4));
@@ -776,8 +901,9 @@ static void do_fwup() {
     out("+FWUP entering bootloader - use the dashboard firmware updater\r\n");
     out("power-cycle the device to return to the app without updating\r\n");
 
-    last_save_flush();   // safe here: guaranteed 5 V SPR, so the write is immediate
-    Settings_ProcessDeferred();
+    // safe here: guaranteed 5 V SPR. [FIX 2026-11-15] Settings_ProcessDeferred()
+    // only committed after its idle window, so a change made <2 s earlier was lost.
+    flush_settings_before_reset();
 
     // On-screen notice (persists on the panel through the reset).
     {
@@ -995,12 +1121,10 @@ static void selftest_start_run() {
     bool src_epr = ((s_port->source_caps[0] >> 23) & 1) != 0;
     if (src_epr && !s_pe->is_in_epr_mode()) {
         out("self-test: entering EPR mode first to enumerate full PDO set...\r\n");
-        user_wants_epr = true;
         target_mv = 5000; target_ma = 0;
         source_mode = SourceMode::AUTO;
         s_dpm->trigger_any(target_mv, target_ma);
-        s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-        s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+        cli_request_epr_entry();   // [FIX 2026-11-15] also arms the retry timer
         selftest_state = SelftestState::PRE_EPR;
     } else {
         selftest_state = SelftestState::BUILD;
@@ -1063,6 +1187,19 @@ static void selftest_tick() {
     if (selftest_state == SelftestState::IDLE) return;
     uint32_t now = HAL_GetTick();
 
+    // [FIX 2026-11-15] Once the output is on (REQUEST..NEXT), stop stepping VBUS
+    // on any latched fault or if the output was switched off (button, 'off',
+    // protection). Jump to REPORT: it prints what ran (unrun steps show "----"),
+    // turns the output off and returns to 5 V.
+    if ((selftest_state == SelftestState::REQUEST ||
+         selftest_state == SelftestState::WAIT_CONTRACT ||
+         selftest_state == SelftestState::NEXT) &&
+        (g_hw_fault || !g_output_enabled)) {
+        out(g_hw_fault ? "\r\nself-test ABORTED: fault latched\r\n"
+                       : "\r\nself-test ABORTED: output switched off\r\n");
+        selftest_state = SelftestState::REPORT;
+    }
+
     switch (selftest_state) {
     case SelftestState::PRE_EPR: {
         // Wait for EPR mode to be active and stable, with caps populated to
@@ -1091,7 +1228,19 @@ static void selftest_tick() {
         }
         // Enable LTC4368 output so the INA228 can measure actual VBUS.
         // The selftest warning already told the user to disconnect loads.
-        Output_Enable();
+        // [FIX 2026-11-15] Guarded enable: a bare Output_Enable() silently
+        // cleared a latched fault and skipped the thermal/cooldown guards.
+        {
+            uint8_t r = Output_Enable_Guarded();
+            if (r != 0) {
+                out(r == 1 ? "self-test ABORTED: output toggle cooldown - retry in 2 s\r\n"
+                  : r == 2 ? "self-test ABORTED: board too hot\r\n"
+                  :          "self-test ABORTED: fault latched - send 'clear' first\r\n");
+                selftest_state = SelftestState::IDLE;
+                return;
+            }
+            g_output_enabled = 1;
+        }
         // Bleed on for the whole run: the INA228 is on the OUTPUT side and
         // the LTC4368 blocks reverse current, so without the bleed the
         // output caps park at the old voltage on every downward step and
@@ -1291,6 +1440,7 @@ static void do_rst() {
     target_mv = 5000; target_ma = 0;
     source_mode = SourceMode::AUTO;
     user_wants_epr = false;
+    cli_on_power_request();   // [FIX 2026-11-15] back to the user OCP
     if (s_dpm) s_dpm->trigger_any(target_mv, target_ma);
     // Success is silent per SCPI convention.
 }
@@ -1422,7 +1572,7 @@ static void do_protect_ocp(const char* arg) {
     int32_t diff = (int32_t)ma - (int32_t)Settings_GetOcpMa();
     int32_t steps = diff / 100;
     if (steps != 0) Settings_SetNumeric(MI_OCP_LIMIT, steps);
-    INA228_SetAlertOverCurrent(&g_ina, (float)Settings_GetOcpMa() / 1000.0f);
+    ocp_rearm();   /* [FIX 2026-11-15] keeps an active PPS CC limit if tighter */
     char b[32]; snprintf(b, sizeof(b), "OCP set to %.2fA\r\n",
                          (double)Settings_GetOcpMa() / 1000.0);
     out(b);
@@ -1602,16 +1752,6 @@ static void seq_tick() {
     seq_step_t0 = HAL_GetTick();
 }
 
-// Reset the EPR failure counter (called when user explicitly requests EPR
-// so the background tracker starts fresh).
-static void reset_epr_fail_tracker() {
-    epr_quick_fail_count = 0;
-    // Arm the fast-retry window: first re-issue fires EPR_FAST_RETRY_MS after
-    // this initial request. Counted from "now" so the initial attempt is free.
-    epr_fast_retry_ms    = HAL_GetTick();
-    epr_fast_retry_count = 0;
-}
-
 // :PD:MODE SPR|EPR | :PD:MODE?
 static void do_pd_mode(const char* arg, bool query) {
     if (!s_port || !s_pe) { err_push(-240, "Hardware missing"); return; }
@@ -1623,8 +1763,14 @@ static void do_pd_mode(const char* arg, bool query) {
     char tmp[8]; strncpy(tmp, arg, sizeof(tmp)-1); tmp[sizeof(tmp)-1]=0;
     uppercase(tmp);
     if (match1(tmp, "EPR")) {
-        reset_epr_fail_tracker();
-        user_wants_epr = true;
+        // [FIX 2026-11-15] Refuse without source EPR capability — otherwise the
+        // retry/escalation machinery kept CC-resetting a source that can't do it.
+        if (!src_epr_capable()) {
+            err_push(-221, "source does not advertise EPR capability");
+            out(s_port->source_caps.empty() ? "EPR: no source capabilities yet\r\n"
+                                            : "EPR: source does not advertise EPR\r\n");
+            return;
+        }
         // Re-prime the DPM target to a safe 5 V before EPR entry. Without
         // this, a stale trigger_position from a prior setpdo call (e.g.
         // setpdo 4 -> 20 V) would cause pdsink's DPM to select that same
@@ -1632,11 +1778,13 @@ static void do_pd_mode(const char* arg, bool query) {
         // what trips Anker A2697's PS_RDY quirk. 'epr' by itself just
         // enters EPR; the user can then issue setpdo/setpps/setavs for a
         // specific voltage.
+        // (Only this explicit 'epr' command re-primes 5 V; the auto-retry no
+        // longer does — see cli_poll — so a later setpdo/set target survives.)
         target_mv = 5000; target_ma = 0;
         source_mode = SourceMode::AUTO;
+        axxpd_prepare_transition(target_mv, 0, 1000U);
         s_dpm->trigger_any(target_mv, target_ma);
-        s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-        s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+        cli_request_epr_entry();
     } else if (match1(tmp, "SPR")) {
         user_wants_epr = false;
         s_port->pe_flags.set(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
@@ -1719,15 +1867,13 @@ static void do_pd_pdo_list_all() {
     // priming as do_pd_mode("EPR"): target_mv=5000 avoids a stale
     // trigger_position from a prior setpdo selecting an EPR slot on entry.
     // ErrorRecovery first ensures the charger is in a clean state.
-    reset_epr_fail_tracker();
     out("list all: entering EPR to enumerate full cap set...\r\n");
-    user_wants_epr = true;
     target_mv = 5000;
     target_ma = 0;
     source_mode = SourceMode::AUTO;
+    axxpd_prepare_transition(target_mv, 0, 1000U);
     s_dpm->trigger_any(target_mv, target_ma);
-    s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-    s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+    cli_request_epr_entry();   // capability checked above
     pending_list_all = true;
     pending_list_all_ms = HAL_GetTick();
 }
@@ -2178,12 +2324,14 @@ static bool try_shortcut(char* line) {
 
     // gpio — read button GPIO pins for wiring debug
     if (match1(cmd, "GPIO")) {
-        char b[80];
-        snprintf(b, sizeof(b), "PB1(DEC)=%u PB2(INC)=%u PB10(SEL)=%u PB11(PWR)=%u\r\n",
-            (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_1),
-            (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_2),
-            (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_10),
-            (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_11));
+        /* [FIX 2026-11-15] buttons are SW1..SW4 = PB12..PB15 (main.h); the old
+         * text read PB1/PB2/PB10/PB11 (V_SENSE, NTC, -, INA228 ALERT). */
+        char b[96];
+        snprintf(b, sizeof(b), "PB14(DEC)=%u PB13(INC)=%u PB12(SEL)=%u PB15(PWR)=%u\r\n",
+            (unsigned)HAL_GPIO_ReadPin(BUTTON_DECREASE_GPIO_Port, BUTTON_DECREASE_Pin),
+            (unsigned)HAL_GPIO_ReadPin(BUTTON_INCREASE_GPIO_Port, BUTTON_INCREASE_Pin),
+            (unsigned)HAL_GPIO_ReadPin(BUTTON_SELECT_GPIO_Port,   BUTTON_SELECT_Pin),
+            (unsigned)HAL_GPIO_ReadPin(BUTTON_POWER_GPIO_Port,    BUTTON_POWER_Pin));
         out(b);
         return true;
     }
@@ -2256,6 +2404,9 @@ static bool try_shortcut(char* line) {
 
     // ina228diag - read manufacturer ID and report init status
     if (match(cmd, "INA228", "INA228DIAG")) {
+        /* [FIX 2026-11-15] This soft-resets the INA228 (alert config lost, OCP
+         * re-armed afterwards) and blocks ~300 ms — refuse with output live. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         extern I2C_HandleTypeDef hi2c3;
         uint8_t rx[2] = {0};
         char b[80];
@@ -2306,7 +2457,7 @@ static bool try_shortcut(char* line) {
             snprintf(b, sizeof(b), "INA228_Init: %s\r\n", ret==HAL_OK?"OK":"FAIL");
             out(b);
             if (ret == HAL_OK) {
-                INA228_SetAlertOverCurrent(&g_ina, 5.5f);
+                ocp_rearm();     /* [FIX 2026-11-15] proper limit, not a hardcoded 5.5 A */
                 HAL_Delay(100);  // let ADC do first conversion
 
                 // Read back registers using Master_Transmit/Receive
@@ -2372,6 +2523,8 @@ static bool try_shortcut(char* line) {
 
     // lcdtest — bare-bones SPI test to the display
     if (match(cmd, "LCDT", "LCDTEST")) {
+        /* [FIX 2026-11-15] ~0.4 s of blocking SPI/delays — refuse with output live. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         extern SPI_HandleTypeDef hspi1;
         char b[64];
 
@@ -2476,9 +2629,20 @@ static bool try_shortcut(char* line) {
 
     // buzzer frequency sweep — test to find resonant frequency
     if (match1(cmd, "BUZZSWEEP")) {
+        /* [FIX 2026-11-15] blocks the main loop for seconds — refuse with output live. */
+        if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
         out("buzzer sweep 800-5000 Hz...\r\n");
         Buzzer_FreqSweep();
         out("done\r\n");
+        return true;
+    }
+
+    // diag — one line of reset/crash diagnostics (Diag_Format, main.c)
+    if (match1(cmd, "DIAG")) {
+        char b[160];
+        int n = Diag_Format(b, (int)sizeof(b));
+        if (n <= 0) snprintf(b, sizeof(b), "diag: n/a");
+        out(b); outln();
         return true;
     }
 
@@ -2521,15 +2685,14 @@ static bool try_shortcut(char* line) {
         bool src_epr_capable = (s_port->source_caps.size() > 0) &&
                                ((s_port->source_caps[0] >> 23) & 1);
         if (mv > 21000 && src_epr_capable && !s_pe->is_in_epr_mode()) {
-            reset_epr_fail_tracker();
-            user_wants_epr = true;
             target_mv = mv;
             target_ma = 0;
             if (nt >= 3) { uint32_t a; if (parse_numeric_unit(tok[2], 'A', &a) && a <= PD_TARGET_MA_MAX) target_ma = a; }
             // source_mode left at whatever the user picked; AUTO by default.
+            axxpd_prepare_transition(target_mv, 0, 2000U);   // EPR entry + jump
             s_dpm->trigger_any(target_mv, target_ma);  // pre-arm for after entry
-            s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-            s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+            // [FIX 2026-11-15] the EPR retry now keeps this target (was reset to 5 V)
+            cli_request_epr_entry();
             char b[96];
             snprintf(b, sizeof(b),
                      "entering EPR first (%u mV is above SPR 21 V ceiling)\r\n",
@@ -2604,13 +2767,10 @@ static bool try_shortcut(char* line) {
             }
             // Arm trigger first (this also sets NEW_POWER_LEVEL - harmless;
             // the EPR_MODE_ENTRY request is processed first in SNK_Ready).
+            axxpd_prepare_transition(0, static_cast<uint8_t>(n), 2000U);
             s_dpm->trigger_by_position(static_cast<uint8_t>(n));
-            Fault_SuppressFor(2000U);
             if (!s_pe->is_in_epr_mode()) {
-                reset_epr_fail_tracker();
-                user_wants_epr = true;
-                s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-                s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+                cli_request_epr_entry();   // capability checked above
             }
             char b[56];
             snprintf(b, sizeof(b), "Requesting EPR PDO %u\r\n", (unsigned)n);
@@ -2629,11 +2789,11 @@ static bool try_shortcut(char* line) {
             err_push(-221, "PDO is not Fixed - use setpps / setavs instead");
             return true;
         }
+        /* Suppress fault detection during VBUS transition (inrush trips LTC4368).
+         * [FIX 2026-11-15] bounded, skipped when already on PDO n; also ends a
+         * PPS CC OCP override (restores the user OCP). */
+        axxpd_prepare_transition(0, static_cast<uint8_t>(n), 2000U);
         s_dpm->trigger_by_position(static_cast<uint8_t>(n));
-        /* Suppress fault detection during VBUS transition (inrush trips LTC4368) */
-        Fault_SuppressFor(2000U);
-        // Restore default OCP (PPS CC override no longer active)
-        INA228_SetAlertOverCurrent(&g_ina, (float)Settings_GetOcpMa() / 1000.0f);
         char b[56]; snprintf(b, sizeof(b), "Requesting Fixed PDO %u\r\n", (unsigned)n);
         out(b);
         return true;
@@ -2673,18 +2833,15 @@ static bool try_shortcut(char* line) {
                 return true;
             }
             target_mv = mv; target_ma = ma; source_mode = SourceMode::PPS;
+            axxpd_prepare_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
             s_dpm->trigger_variant(pd::PDO_VARIANT::APDO_PPS, mv, ma);
             // If user specified a CC current limit, set INA228 OCP to enforce
             // it locally in case the charger doesn't honour the operating
-            // current in the PPS RDO.  Restore the default OCP when the
-            // current argument is omitted (ma == 0).
-            if (ma > 0) {
-                float cc_amps = (float)ma / 1000.0f * 1.15f; // 15% margin
-                INA228_SetAlertOverCurrent(&g_ina, cc_amps);
-            } else {
-                float def_amps = (float)Settings_GetOcpMa() / 1000.0f;
-                INA228_SetAlertOverCurrent(&g_ina, def_amps);
-            }
+            // current in the PPS RDO (15 % margin). [FIX 2026-11-15] armed as
+            // min(user OCP, 1.15*I) and dropped again automatically once the
+            // contract leaves PPS (ocp_cc_track) or on the next request.
+            // ma == 0 keeps the user OCP (prepare_transition cleared any override).
+            if (ma > 0) ocp_set_cc(ma);
             char b[64];
             snprintf(b, sizeof(b), "Requesting PPS %u mV / %u mA\r\n",
                      (unsigned)mv, (unsigned)ma);
@@ -2740,6 +2897,7 @@ static bool try_shortcut(char* line) {
             if (!have_avs) { best_min = vmin; best_max = vmax; have_avs = true; }
             if (mv >= vmin && mv <= vmax) {
                 target_mv = mv; target_ma = 0; source_mode = SourceMode::AVS;
+                axxpd_prepare_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
                 s_dpm->trigger_variant(variant, mv, 0);
                 char b[64];
                 snprintf(b, sizeof(b), "Requesting %s AVS %u mV\r\n",
@@ -2843,7 +3001,17 @@ static void dispatch(char* line) {
         while (*semi && *semi != ';') semi++;
         bool more = (*semi == ';');
         if (more) *semi = 0;
+        bool was_pending = selftest_pending_confirm;
         dispatch_one(line);
+        // [FIX 2026-11-15] The self-test confirmation must be typed on its own
+        // line: 'selftest;OK' (or a pasted command stream) used to answer its
+        // own safety prompt. Cancel the prompt and drop the rest of the line.
+        if (more && !was_pending && selftest_pending_confirm) {
+            selftest_pending_confirm = false;
+            out("Self-test ABORTED: type 'OK' on a separate line to confirm.\r\n");
+            err_push(-200, "Self-test aborted by user");
+            break;
+        }
         if (!more) break;
         line = semi + 1;
     }
@@ -2897,12 +3065,16 @@ static void dispatch_one(char* line) {
             out(axxpd_is_opc_done() ? "1" : "0"); outln();
         }
         else if (match1(cmd, "WAI") && !q) {
-            // *WAI — block until operation complete or 5 s timeout
+            // *WAI — block until operation complete or 5 s timeout.
+            // [FIX 2026-11-15] This loop services only the PD stack (no
+            // software protection / buttons), so with the output ON the wait
+            // is capped at 300 ms; poll *OPC? for longer transitions.
             uint32_t t0 = HAL_GetTick();
+            uint32_t tmo = g_output_enabled ? 300U : 5000U;
             while (!axxpd_is_opc_done()) {
                 IWDG->KR = 0xAAAAU;
                 axxpd_run();
-                if ((uint32_t)(HAL_GetTick() - t0) >= 5000U) {
+                if ((uint32_t)(HAL_GetTick() - t0) >= tmo) {
                     out("TIMEOUT\r\n"); return;
                 }
             }
@@ -3061,7 +3233,7 @@ static void dispatch_one(char* line) {
                     int32_t diff = (int32_t)ma - (int32_t)Settings_GetOcpMa();
                     int32_t steps = diff / 100;
                     if (steps != 0) Settings_SetNumeric(MI_OCP_LIMIT, steps);
-                    INA228_SetAlertOverCurrent(&g_ina, (float)Settings_GetOcpMa() / 1000.0f);
+                    ocp_rearm();   /* [FIX 2026-11-15] min(user, PPS CC) */
                     out("OK\r\n");
                 } else {
                     err_push(-222, "bad current value");
@@ -3440,27 +3612,52 @@ void cli_poll() {
     }
 
     // --- EPR failure tracking + ErrorRecovery ---
+    // [FIX 2026-11-15] Reworked:
+    //  - fast retry re-issues ONLY EPR_MODE_ENTRY (it used to re-prime a 5 V
+    //    target, which replaced the PDO the user had just picked);
+    //  - the retry count is reset only when the intent is (re)set, not every
+    //    time EPR is reached (a later EPR loss used to restart retries + 5 V);
+    //  - intent is dropped if the source stops advertising EPR;
+    //  - ErrorRecovery (drops Rd -> VBUS loss) is capped at EPR_ESCALATION_MAX
+    //    per request and always preceded by Output_Disable().
     {
         static constexpr uint32_t EPR_QUICK_FAIL_WINDOW_MS = 5000;
         static constexpr uint32_t EPR_QUICK_FAIL_THRESHOLD = 2;
         static constexpr uint32_t EPR_STUCK_TIMEOUT_MS = 30000;  // Pattern B timeout
+        static constexpr uint32_t EPR_FAST_RETRY_MS  = 2000;
+        static constexpr uint8_t  EPR_FAST_RETRY_MAX = 4;
         static bool     epr_tracker_prev = false;
         static uint32_t epr_tracker_enter_ms = 0;
-        static uint32_t epr_want_since_ms = 0;   // when user_wants_epr became true
-        static bool     epr_want_armed = false;   // tracking Pattern B
 
         if (s_pe && s_driver && user_wants_epr) {
+            uint32_t now = HAL_GetTick();
             bool in_epr = s_pe->is_in_epr_mode();
+            bool give_up = false;
+
+            // Capability gone (new caps without the EPR bit): stop trying.
+            // Empty caps (hard reset / detach in progress) are not a verdict.
+            if (!in_epr && !s_port->source_caps.empty() && !src_epr_capable()) {
+                give_up = true;
+            }
 
             if (in_epr && !epr_tracker_prev) {
                 // Just entered EPR — start the stability timer.
-                epr_tracker_enter_ms = HAL_GetTick();
+                epr_tracker_enter_ms = now;
             }
 
-            if (!in_epr && epr_tracker_prev) {
+            // Escalation step: ErrorRecovery with the output off, capped.
+            auto escalate = [&](const char* why) {
+                if (epr_escalations >= EPR_ESCALATION_MAX) { give_up = true; return; }
+                epr_escalations++;
+                if (state_trace || axxpd_low_trace) { out("#DBG "); out(why); outln(); }
+                if (g_output_enabled) { Output_Disable(); g_output_enabled = 0; }
+                s_driver->error_recovery();
+            };
+
+            if (!give_up && !in_epr && epr_tracker_prev) {
                 // Just lost EPR.  If it lasted < 5 s, this is a "quick failure"
                 // (charger hard-reset right after Enter_Succeeded).
-                uint32_t held_ms = HAL_GetTick() - epr_tracker_enter_ms;
+                uint32_t held_ms = now - epr_tracker_enter_ms;
                 if (held_ms < EPR_QUICK_FAIL_WINDOW_MS) {
                     epr_quick_fail_count++;
                     if (epr_quick_fail_count >= EPR_QUICK_FAIL_THRESHOLD) {
@@ -3468,43 +3665,31 @@ void cli_poll() {
                         // EPR entered but lost quickly — cable discovery may
                         // have failed.  Enable cable_emu + ErrorRecovery so
                         // the next attempt can emulate the e-marker.
-                        if (s_driver->is_cable_emu_disabled()) {
-                            if (state_trace || axxpd_low_trace) out("#DBG EPR quick-fail: enabling cable_emu + CC reset\r\n");
-                            s_driver->enable_cable_emu();
-                        } else {
-                            if (state_trace || axxpd_low_trace) out("#DBG EPR quick-fail: CC reset (cable_emu already on)\r\n");
-                        }
-                        s_driver->error_recovery();
+                        if (s_driver->is_cable_emu_disabled()) s_driver->enable_cable_emu();
+                        escalate("EPR quick-fail: cable_emu on + CC reset");
                     }
                 }
             }
 
-            // EPR stable for > window → reset failure count + stuck timer.
-            if (in_epr && (int32_t)(HAL_GetTick() - epr_tracker_enter_ms) >
+            // EPR stable for > window → reset failure count.
+            if (in_epr && (int32_t)(now - epr_tracker_enter_ms) >
                           (int32_t)EPR_QUICK_FAIL_WINDOW_MS) {
                 epr_quick_fail_count = 0;
-                epr_want_armed = false;  // success — stop Pattern B tracking
             }
+            // While in EPR the Pattern B stuck timer is held at "now", so it
+            // only counts time spent wanting-but-not-in EPR.
+            if (in_epr) epr_want_since_ms = now;
 
             epr_tracker_prev = in_epr;
 
             // Fast auto-retry: the first EPR_Mode(Enter) is often ignored by the
-            // source (falls back to 5 V SPR, request consumed). Re-issue quickly
-            // a few times — the retry almost always enters on the 2nd attempt.
-            // Runs before the slow Pattern B cable_emu/ErrorRecovery escalation.
-            static constexpr uint32_t EPR_FAST_RETRY_MS  = 2000;
-            static constexpr uint8_t  EPR_FAST_RETRY_MAX = 4;
-            if (in_epr) {
-                epr_fast_retry_count = 0;           // entered — stop retrying
-            } else if (epr_fast_retry_count < EPR_FAST_RETRY_MAX &&
-                       (int32_t)(HAL_GetTick() - epr_fast_retry_ms) >=
-                       (int32_t)EPR_FAST_RETRY_MS) {
-                epr_fast_retry_ms = HAL_GetTick();
+            // source (falls back to SPR, request consumed). Re-issue the ENTRY
+            // request only — the DPM target (user's choice) is left untouched.
+            if (!give_up && !in_epr && epr_fast_retry_count < EPR_FAST_RETRY_MAX &&
+                (int32_t)(now - epr_fast_retry_ms) >= (int32_t)EPR_FAST_RETRY_MS) {
+                epr_fast_retry_ms = now;
                 epr_fast_retry_count++;
-                // Re-prime a safe 5 V target (as do_pd_mode does) and re-issue.
-                s_dpm->trigger_any(5000, 0);
-                s_port->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-                s_port->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+                epr_issue_entry();
                 if (state_trace || axxpd_low_trace)
                     out("#DBG EPR fast-retry\r\n");
             }
@@ -3512,27 +3697,29 @@ void cli_poll() {
             // Pattern B: user_wants_epr is true but EPR never enters.
             // This catches sources that ignore EPR_Mode(Enter) because cable
             // discovery fails (no e-marker and cable_emu is disabled).
-            // Strategy: first timeout → enable cable_emu (no CC reset).
-            //           second timeout → full ErrorRecovery (CC reset).
-            if (!epr_want_armed) {
-                epr_want_armed = true;
-                epr_want_since_ms = HAL_GetTick();
-            }
-            if (!in_epr && (int32_t)(HAL_GetTick() - epr_want_since_ms) >
-                           (int32_t)EPR_STUCK_TIMEOUT_MS) {
-                epr_want_armed = false;  // restart timer for next round
+            // Strategy: first timeout → enable cable_emu (no CC reset);
+            //           later timeouts → ErrorRecovery (capped), then give up.
+            if (!give_up && !in_epr &&
+                (int32_t)(now - epr_want_since_ms) > (int32_t)EPR_STUCK_TIMEOUT_MS) {
+                epr_want_since_ms = now;   // restart timer for next round
                 if (s_driver->is_cable_emu_disabled()) {
-                    // First stuck: try enabling cable_emu (cable has no e-marker)
                     if (state_trace || axxpd_low_trace) out("#DBG EPR stuck: enabling cable_emu\r\n");
                     s_driver->enable_cable_emu();
+                    epr_issue_entry();
                 } else {
-                    // Second stuck: cable_emu was already on, do full CC reset
-                    if (state_trace || axxpd_low_trace) out("#DBG ErrorRecovery: EPR stuck with cable_emu on\r\n");
-                    s_driver->error_recovery();
+                    escalate("ErrorRecovery: EPR stuck with cable_emu on");
                 }
             }
+
+            if (give_up) {
+                // Drop the intent: cli_poll re-pins EPR_AUTO_ENTER_DISABLED and
+                // all retries stop. 'epr' / setpdo 8+ start a fresh attempt.
+                user_wants_epr = false;
+                s_port->dpm_requests.clear(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+                if (events_enabled) out("#EVT EPR_FAILED\r\n");
+            }
         } else {
-            epr_want_armed = false;
+            epr_tracker_prev = s_pe ? s_pe->is_in_epr_mode() : false;
         }
     }
 
@@ -3565,10 +3752,23 @@ void cli_poll() {
         }
     }
 
+    ocp_cc_track();   // [FIX 2026-11-15] drop PPS CC OCP once the contract left PPS
     selftest_tick();
     seq_tick();
     maybe_emit_events();
     pdtrace_drain();
+
+    // [FIX 2026-11-15] RX ring overrun (host flooded while the loop was busy):
+    // bytes were dropped somewhere after everything currently buffered, so no
+    // buffered line can be trusted to be intact. Discard the partial line and
+    // the whole buffer, and keep discarding until the next line end.
+    if (CDC_RxTakeOverflow()) {
+        while (CDC_RxGetByte() >= 0) {}
+        line_len = 0;
+        line_overflow = true;
+        out("\r\nERR input overrun - line(s) discarded\r\n");
+        err_push(-363, "Input buffer overrun");
+    }
 
     // Drain CDC RX ring buffer byte-by-byte.
     int16_t rx;
@@ -3576,7 +3776,14 @@ void cli_poll() {
         char c = static_cast<char>(rx);
         if (c == '\r' || c == '\n') {
             outln();
-            if (line_len > 0) {
+            if (line_overflow) {
+                // [FIX 2026-11-15] over-long / damaged line: never execute a
+                // truncated command — discard it with an error.
+                line_overflow = false;
+                line_len = 0;
+                out("ERR line too long - discarded\r\n");
+                err_push(-223, "Too much data");
+            } else if (line_len > 0) {
                 line_buf[line_len] = 0;
                 dispatch(line_buf);
                 line_len = 0;
@@ -3584,10 +3791,14 @@ void cli_poll() {
         } else if (c == 0x08 || c == 0x7F) {       // BS / DEL
             if (line_len > 0) { line_len--; out("\b \b"); }
         } else if (c == 0x03) {                     // Ctrl-C: abort line
-            line_len = 0; out("^C\r\n");
-        } else if (c >= 32 && c < 127 && line_len + 1 < CLI_LINE_MAX) {
-            line_buf[line_len++] = c;
-            out_char(c);
+            line_len = 0; line_overflow = false; out("^C\r\n");
+        } else if (c >= 32 && c < 127) {
+            if (line_len + 1 < CLI_LINE_MAX) {
+                line_buf[line_len++] = c;
+                out_char(c);
+            } else {
+                line_overflow = true;               // rest of this line is dropped
+            }
         }
     }
 

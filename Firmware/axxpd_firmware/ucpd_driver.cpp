@@ -200,6 +200,12 @@ void UcpdDriver::setup() {
 // ---------------------------------------------------------------------------
 
 void UcpdDriver::error_recovery() {
+    // [FIX 2026-11-15] The source drops VBUS and the contract when it sees the
+    // detach below, so the contract is gone from this point on. Clearing it
+    // makes main.c's "output off on contract loss" and the contract-relative
+    // protections see the truth instead of a stale RDO.
+    port_.rdo_contracted = 0;
+
     // 1. Remove Rd from both CC lines — charger sees cable unplug.
     LL_UCPD_SetccEnable(ucpd_, LL_UCPD_CCENABLE_NONE);
     LL_UCPD_RxDisable(ucpd_);
@@ -297,9 +303,62 @@ bool UcpdDriver::try_active_cc_result(pd::TCPC_CC_LEVEL::Type& cc) {
 // VBUS + polarity
 // ---------------------------------------------------------------------------
 
+// [FIX 2026-11-15] Charger-side VBUS from the V_SENSE divider (PB1). Strong
+// definition lives in main.c (Core); this weak fallback keeps the PD glue
+// linkable on its own and means "reading not available". Must be ISR-safe
+// and non-blocking: pdsink's TC layer calls is_vbus_ok() from the SysTick
+// PD tick as well as from the main loop.
+extern "C" __attribute__((weak)) uint32_t Vbus_InputMv(void) { return 0xFFFFFFFFu; }
+
+// Last hard-reset event (sent or received) — see is_vbus_ok().
+static volatile uint32_t s_last_hr_tick = 0;
+static volatile bool     s_hr_seen = false;
+
 bool UcpdDriver::is_vbus_ok() {
-    // No VBUS ADC on NUCLEO-G431KB — trust CC attachment
-    return true;
+    // [FIX 2026-11-15] Was hardcoded true, so TC never left SINK_ATTACHED and a
+    // charger unplug (MCU kept alive by the data port) left a stale contract.
+    //
+    // Design (deliberately conservative — a false "absent" drops the contract):
+    //  - Present  : VBUS >= 2.5 V. Below every legal level incl. PPS 3.3 V
+    //               minimum, and below any PDO-to-PDO transition trough.
+    //  - Absent   : only after VBUS stays < 2.5 V for >= 25 ms continuously.
+    //  - Unknown  : reading unavailable (0xFFFFFFFF) -> "present" (old
+    //               behaviour). Also "present" until the first valid reading
+    //               >= 2.5 V has been seen, so an ADC that isn't running yet
+    //               (axxpd_init runs before MX_ADC*_Init) or a broken channel
+    //               can never block the initial attach.
+    //  - Hard reset: the source deliberately takes VBUS to vSafe0V for
+    //               ~0.7-1.9 s (tSafe0V + tSrcRecover + tSrcTurnOn). Per the
+    //               Type-C/PD spec a sink must not treat that as a detach, so
+    //               VBUS absence is ignored for 2.5 s after any hard reset
+    //               (sent or received) and pdsink's own HR recovery path runs
+    //               unchanged. If VBUS is still gone after that, it is a real
+    //               detach (e.g. charger latched off) and TC goes DETACHED.
+    // No detach loop: once DETACHED, TC only re-attaches after VBUS is back
+    // >= 2.5 V for its own 100 ms debounce.
+    static constexpr uint32_t VBUS_PRESENT_MV  = 2500;
+    static constexpr uint32_t VBUS_ABSENT_MS   = 25;
+    static constexpr uint32_t VBUS_HR_GRACE_MS = 2500;
+    static bool     armed = false;        // a valid "present" reading was seen
+    static bool     low_pending = false;
+    static uint32_t low_since = 0;
+
+    uint32_t mv = Vbus_InputMv();
+    if (mv == 0xFFFFFFFFu) { low_pending = false; return true; }
+
+    uint32_t now = HAL_GetTick();
+    if (mv >= VBUS_PRESENT_MV) {
+        armed = true;
+        low_pending = false;
+        return true;
+    }
+    if (!armed) return true;
+    if (s_hr_seen && (uint32_t)(now - s_last_hr_tick) < VBUS_HR_GRACE_MS) {
+        low_pending = false;              // HR in progress: VBUS loss is expected
+        return true;
+    }
+    if (!low_pending) { low_pending = true; low_since = now; return true; }
+    return (uint32_t)(now - low_since) < VBUS_ABSENT_MS;
 }
 
 void UcpdDriver::req_set_polarity(pd::TCPC_POLARITY active_cc) {
@@ -552,6 +611,17 @@ bool UcpdDriver::is_set_bist_done() { return true; }
 
 void UcpdDriver::req_hr_send() {
     hr_sent_ = false;
+    s_last_hr_tick = HAL_GetTick();   // [FIX 2026-11-15] VBUS-loss grace (is_vbus_ok)
+    s_hr_seen = true;
+    // [FIX 2026-11-15] Report the HR result truthfully through tcpc_tx_status,
+    // as pdsink's PRL_HR_Wait_for_PHY_Hard_Reset_Complete expects (same scheme
+    // as the reference FUSB302 driver): SENDING now, SUCCEEDED on HRSTSENT,
+    // FAILED on HRSTDISC. Previously the status was never set, so PRL acted on
+    // whatever a previous message left there (or the 5 ms timeout), and a
+    // discarded HR was reported as sent. A stale software-GoodCRC wait must
+    // not be able to overwrite the HR status either.
+    tx_awaiting_goodcrc_ = false;
+    port_.tcpc_tx_status.store(pd::TCPC_TRANSMIT_STATUS::SENDING);
     LL_UCPD_SendHardReset(ucpd_);
     if (g_pdtrace_enabled) pdtrace_push(0, 0, PDTRACE_F_TX, PDTRACE_KIND_HR);
     dbg("[UCPD] HR send\r\n");
@@ -980,6 +1050,8 @@ void UcpdDriver::irq_handle_txmsgabt() {
 void UcpdDriver::irq_handle_rxhrstdet() {
     ucpd_rxhrstdet_count++;
     LL_UCPD_ClearFlag_RxHRST(ucpd_);
+    s_last_hr_tick = HAL_GetTick();   // [FIX 2026-11-15] VBUS-loss grace (is_vbus_ok)
+    s_hr_seen = true;
     if (g_pdtrace_enabled) pdtrace_push(0, 0, 0, PDTRACE_KIND_HR);
 
     // Cancel any in-flight cable_emu TX and reset message ID counter.
@@ -999,6 +1071,21 @@ void UcpdDriver::irq_handle_rxhrstdet() {
 
 void UcpdDriver::irq_handle_hrstsent() {
     LL_UCPD_ClearFlag_TxHRSTSENT(ucpd_);
+    hr_finish(pd::TCPC_TRANSMIT_STATUS::SUCCEEDED);
+}
+
+// [FIX 2026-11-15] HR discarded by the PHY (e.g. an incoming message won the
+// line). Previously routed to irq_handle_hrstsent() and reported as sent.
+// The PRL still advances (is_hr_send_done) but now sees FAILED and logs it;
+// pdsink then proceeds with its normal hard-reset recovery either way.
+void UcpdDriver::irq_handle_hrstdisc() {
+    LL_UCPD_ClearFlag_TxHRSTDISC(ucpd_);
+    hr_finish(pd::TCPC_TRANSMIT_STATUS::FAILED);
+}
+
+void UcpdDriver::hr_finish(pd::TCPC_TRANSMIT_STATUS status) {
+    auto expected = pd::TCPC_TRANSMIT_STATUS::SENDING;
+    port_.tcpc_tx_status.compare_exchange_strong(expected, status);
     cable_goodcrc_tx_pending_ = false;
     cable_response_tx_pending_ = false;
     cable_emu_reset();

@@ -868,6 +868,15 @@ public:
         port.pe_flags.set(PE_FLAG::EPR_AUTO_ENTER_DISABLED);
         port.dpm_requests.clear_all();
 
+        // [AxxPD fix 2026-11-15] A hard reset ends the explicit contract (the
+        // source returns VBUS to vSafe0V -> vSafe5V). rdo_contracted was set
+        // once on Accept and never cleared, so the application kept seeing the
+        // old contract (stale protection limits, "output off on contract loss"
+        // never fired). Source caps are kept: they are refreshed by the next
+        // Source_Capabilities in Evaluate_Capability.
+        port.rdo_contracted = 0;
+        port.rdo_to_request = 0;
+
         // If you need to pend, call `wait_dpm_transit_to_default(true)` in the
         // event handler, and `wait_dpm_transit_to_default(false)` to continue.
         port.notify_dpm(MsgToDpm_TransitToDefault());
@@ -1415,6 +1424,9 @@ void PE::init() {
     change_state(afsm::Uninitialized);
     port.pe_flags.clear_all();
     port.dpm_requests.clear_all();
+    // [AxxPD fix 2026-11-15] fresh attach starts without a contract
+    port.rdo_contracted = 0;
+    port.rdo_to_request = 0;
     port.revision = MaxSupportedRevision;
     active_dpm_request = DPM_REQUEST_FLAG::NONE;
     port.timers.stop_range(PD_TIMERS_RANGE::PE);
@@ -1592,6 +1604,14 @@ void PE_EventListener::on_receive(const MsgSysUpdate&) {
             if (!pe.port.is_attached) {
                 pe.local_state = PE::LOCAL_STATE::DISABLED;
                 pe.change_state(afsm::Uninitialized);
+                // [AxxPD fix 2026-11-15] Detach: no source, no contract.
+                // Clear the contract, the caps and the EPR-mode flag so the
+                // application doesn't act on a stale contract.
+                pe.port.rdo_contracted = 0;
+                pe.port.rdo_to_request = 0;
+                pe.port.source_caps.clear();
+                pe.port.pe_flags.clear(PE_FLAG::HAS_EXPLICIT_CONTRACT);
+                pe.port.pe_flags.clear(PE_FLAG::IN_EPR_MODE);
                 break;
             }
 

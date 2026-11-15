@@ -50,6 +50,14 @@ void     axxpd_enable_epr(void);
 void     axxpd_disable_epr_intent(void);
 void     axxpd_enable_cable_emu(void);
 
+/* [FIX 2026-11-15] Request-transition helpers (see axxpd_main.cpp).
+ * axxpd_transition_suppress: bounded fault-suppression for PD transitions.
+ * axxpd_prepare_transition: common preamble for every power request —
+ *   skips suppression for a redundant request (already at mv / position),
+ *   else arms the bounded window; ends any PPS CC OCP override. */
+void     axxpd_transition_suppress(uint32_t ms);
+void     axxpd_prepare_transition(uint32_t mv, uint8_t pos, uint32_t ms);
+
 /* Verify PD stack health — force HAS_EXPLICIT_CONTRACT if contract exists */
 void     axxpd_ensure_contract_flag(void);
 

@@ -236,8 +236,8 @@ extern "C" void axxpd_ucpd_irq(void) {
         LL_UCPD_ClearFlag_RxOvr(UCPD1);
     }
     if (active & UCPD_SR_HRSTDISC) {
-        LL_UCPD_ClearFlag_TxHRSTDISC(UCPD1);
-        s_driver->irq_handle_hrstsent(); // Treat HR discard as completion
+        // [FIX 2026-11-15] report a discarded HR as FAILED (was reported as sent)
+        s_driver->irq_handle_hrstdisc();
     }
     if (active & UCPD_SR_TXUND)     LL_UCPD_ClearFlag_TxUND(UCPD1);
 }
@@ -397,6 +397,53 @@ extern "C" uint8_t axxpd_get_cable_info(uint8_t *type, uint8_t *max_current,
     return 0; // 0 = cable info not available
 }
 
+// [FIX 2026-11-15] Bounded suppression for request-driven PD transitions.
+// Fault_SuppressFor() is extend-only, so a host stepping set/setpdo/seq faster
+// than the window used to keep software protection blind indefinitely. A
+// "chain" of back-to-back windows may cover at most SUP_CHAIN_MAX_MS; after
+// that, requests stop extending it until protection has been live for
+// SUP_MIN_LIVE_MS. Worst case is therefore 3 s blind / 1 s live, never
+// "forever". Hardware protection (LTC4368 / INA310 / COMP1) is never affected.
+extern "C" void axxpd_transition_suppress(uint32_t ms) {
+    static constexpr uint32_t SUP_CHAIN_MAX_MS = 3000U;
+    static constexpr uint32_t SUP_MIN_LIVE_MS  = 1000U;
+    static bool     s_any = false;
+    static uint32_t s_chain_t0 = 0;
+    static uint32_t s_end = 0;
+    uint32_t now = HAL_GetTick();
+    if (!s_any || (int32_t)(now - s_end) >= (int32_t)SUP_MIN_LIVE_MS) {
+        s_any = true;
+        s_chain_t0 = now;                    // protection was live long enough
+    }
+    uint32_t used = now - s_chain_t0;
+    if (used >= SUP_CHAIN_MAX_MS) return;
+    if (ms > SUP_CHAIN_MAX_MS - used) ms = SUP_CHAIN_MAX_MS - used;
+    Fault_SuppressFor(ms);
+    uint32_t end = now + ms;
+    if ((int32_t)(end - s_end) > 0) s_end = end;
+}
+
+// True when the live contract already delivers `mv` (+-50 mV).
+static bool contract_at_mv(uint32_t mv) {
+    if (axxpd_get_active_pdo_index() == 0) return false;
+    uint32_t cur = static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+    return (cur + 50U >= mv) && (cur <= mv + 50U);
+}
+
+// [FIX 2026-11-15] Common preamble for every power-level request (UI, boot,
+// seq, CLI). `pos` != 0 means a request by PDO position, else by voltage.
+//  - A redundant request (already on that position / voltage) causes no VBUS
+//    transition, so it does NOT re-arm the fault-suppression window.
+//  - Otherwise arm the bounded transition window (see above).
+//  - Any new request ends a PPS constant-current OCP override; the CLI's
+//    setpps re-applies its own CC limit after calling this.
+extern "C" void axxpd_prepare_transition(uint32_t mv, uint8_t pos, uint32_t ms) {
+    bool redundant = pos ? (axxpd_get_active_pdo_index() == pos)
+                         : contract_at_mv(mv);
+    if (!redundant) axxpd_transition_suppress(ms);
+    cli_on_power_request();
+}
+
 extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
     if (!s_dpm) return;
     /* Suppress software fault detection for 1 s.  During a PD voltage
@@ -405,8 +452,9 @@ extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
      * The 1 s window covers: PD negotiation (~100 ms) + source VBUS
      * ramp (~30 ms per spec) + inrush / cap settling.
      * Hardware protection (LTC4368 OVP/OCP latch) is NOT affected and
-     * remains active at all times. */
-    Fault_SuppressFor(1000U);
+     * remains active at all times. [FIX 2026-11-15] bounded + skipped when
+     * the request is redundant (axxpd_prepare_transition). */
+    axxpd_prepare_transition(mv, 0, 1000U);
     s_opc_pending  = 1;
     s_opc_target_mv = mv;
     /* Snapshot the contract present now so OPC can tell a fresh contract from
@@ -419,11 +467,18 @@ extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
         s_opc_arm_match = (axxpd_get_active_pdo_index() > 0 &&
                            cur_mv + tight >= mv && cur_mv <= mv + tight) ? 1 : 0;
     }
-    if (s_port_ptr) s_port_ptr->pe_flags.set(pd::PE_FLAG::HAS_EXPLICIT_CONTRACT);
+    /* [FIX 2026-11-15] only repair the flag when a contract actually exists —
+     * during hard-reset recovery rdo_contracted is now 0 and forcing the flag
+     * would make the PE treat "no contract" as an explicit one. */
+    if (s_port_ptr && s_port_ptr->rdo_contracted != 0)
+        s_port_ptr->pe_flags.set(pd::PE_FLAG::HAS_EXPLICIT_CONTRACT);
 
     /* Smart PDO routing: trigger_any handles Fixed + PPS but not AVS.
-     * First check if PPS can cover this voltage. If not, try AVS. */
+     * [FIX 2026-11-15] An exact Fixed PDO always wins (28/36/48 V used to be
+     * routed to EPR AVS even when a Fixed EPR PDO matched exactly). Otherwise
+     * check whether PPS covers the voltage, and only then fall back to AVS. */
     bool use_avs = false;
+    bool exact_fixed = false;
     if (s_port_ptr) {
         /* Find PPS max voltage */
         uint32_t pps_max = 0;
@@ -433,7 +488,9 @@ extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
             if (pdo == 0) continue;
             uint32_t type = (pdo >> 30) & 0x3;
             uint32_t sub  = (pdo >> 28) & 0x3;
-            if (type == 3 && sub == 0) {
+            if (type == 0) {
+                if (((pdo >> 10) & 0x3FF) * 50 == mv) exact_fixed = true;
+            } else if (type == 3 && sub == 0) {
                 uint32_t hi = ((pdo >> 17) & 0xFF) * 100;
                 if (hi > pps_max) pps_max = hi;
             } else if (type == 3 && sub == 1) {
@@ -441,19 +498,19 @@ extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
                 avs_max = ((pdo >> 17) & 0x1FF) * 100;
             }
         }
-        /* Only use AVS if voltage exceeds PPS range AND fits AVS */
-        if (mv > pps_max && avs_max > 0 && mv >= avs_min && mv <= avs_max) {
+        /* Only use AVS if no exact Fixed PDO, voltage exceeds PPS range AND fits AVS */
+        if (!exact_fixed && mv > pps_max && avs_max > 0 && mv >= avs_min && mv <= avs_max) {
             s_dpm->trigger_variant(pd::PDO_VARIANT::APDO_EPR_AVS, mv, ma);
             if (s_pe && !s_pe->is_in_epr_mode()) {
-                cli_set_epr_intent(true);
-                s_port_ptr->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-                s_port_ptr->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+                cli_request_epr_entry();   /* intent + retry timer + entry request */
                 s_port_ptr->wakeup();
             }
             use_avs = true;
         }
     }
-    if (!use_avs) {
+    if (exact_fixed) {
+        s_dpm->trigger_variant(pd::PDO_VARIANT::FIXED, mv, ma);
+    } else if (!use_avs) {
         s_dpm->trigger_any(mv, ma);
     }
 }
@@ -504,7 +561,7 @@ extern "C" uint8_t axxpd_is_opc_done(void) {
 
 extern "C" void axxpd_request_pdo_position(uint8_t position) {
     if (!s_dpm) return;
-    Fault_SuppressFor(2000U);
+    axxpd_prepare_transition(0, position, 2000U);   /* [FIX 2026-11-15] bounded, skip if redundant */
     s_opc_pending = 1;
     s_opc_target_mv = 0;
     /* Snapshot the current contract; OPC completes when a contract distinct
@@ -515,27 +572,25 @@ extern "C" void axxpd_request_pdo_position(uint8_t position) {
     // clear_all() wipes this flag and request_new_power_level() silently
     // drops the request.  We know a contract exists because the MCU is
     // running (powered from VBUS via negotiated 5V).
-    if (s_port_ptr) s_port_ptr->pe_flags.set(pd::PE_FLAG::HAS_EXPLICIT_CONTRACT);
+    /* [FIX 2026-11-15] only when a contract exists (see axxpd_request_voltage) */
+    if (s_port_ptr && s_port_ptr->rdo_contracted != 0)
+        s_port_ptr->pe_flags.set(pd::PE_FLAG::HAS_EXPLICIT_CONTRACT);
     s_dpm->trigger_by_position(position);
-    /* EPR slots (8+) need EPR mode active — trigger entry if not already */
+    /* EPR slots (8+) need EPR mode active — trigger entry if not already.
+     * cli_request_epr_entry() refuses a source without EPR capability. */
     if (position >= 8 && s_pe && !s_pe->is_in_epr_mode()) {
-        cli_set_epr_intent(true);
-        s_port_ptr->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-        s_port_ptr->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
-        s_port_ptr->wakeup();
+        if (cli_request_epr_entry()) s_port_ptr->wakeup();
     }
 }
 
 extern "C" void axxpd_enable_epr(void) {
     if (!s_port_ptr) return;
-    // Only attempt EPR if source actually advertises EPR capability.
-    // Without this check, the ErrorRecovery timeout loop fires every 30s
-    // on non-EPR sources, causing CC resets that disrupt PDO switching.
-    if (!axxpd_is_src_epr_capable()) return;
-    cli_set_epr_intent(true);  // prevent cli_poll() from re-disabling EPR
-    s_port_ptr->pe_flags.clear(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
-    s_port_ptr->dpm_requests.set(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
-    s_port_ptr->wakeup();
+    // Only attempt EPR if source actually advertises EPR capability
+    // (checked inside cli_request_epr_entry). Without this check, the
+    // ErrorRecovery escalation fired on non-EPR sources, causing CC resets
+    // that disrupt PDO switching. The intent (set inside) prevents cli_poll()
+    // from re-disabling EPR auto-entry and (re)starts the retry timer.
+    if (cli_request_epr_entry()) s_port_ptr->wakeup();
 }
 
 extern "C" void axxpd_disable_epr_intent(void) {
