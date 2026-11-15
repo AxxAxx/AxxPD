@@ -98,9 +98,11 @@ public:
     void irq_handle_txmsgabt();
     void irq_handle_rxhrstdet();
     void irq_handle_hrstsent();
+    void irq_handle_hrstdisc();   // [FIX 2026-11-15] HR discarded -> reported FAILED
     void irq_handle_typec_event();
 
 private:
+    void hr_finish(pd::TCPC_TRANSMIT_STATUS status);  // HR TX result (ISR)
     pd::Port& port_;
     UCPD_TypeDef* ucpd_ = UCPD1;
     pd::TCPC_POLARITY polarity_ = pd::TCPC_POLARITY::NONE;

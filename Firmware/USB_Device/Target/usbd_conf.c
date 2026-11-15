@@ -95,7 +95,14 @@ void HAL_PCD_MspInit(PCD_HandleTypeDef* pcdHandle)
     HAL_NVIC_SetPriority(USB_LP_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(USB_LP_IRQn);
   /* USER CODE BEGIN USB_MspInit 1 */
-
+    /* [FIX 2026-11-15] Re-prioritise USB below UCPD (0) and the fault EXTIs (1).
+     * At 0 the USB IRQ could delay a fault EXTI by a whole USB transfer.
+     * Nothing depends on USB preempting those: the CDC RX ring is single
+     * producer (this IRQ) / single consumer (main loop), and
+     * CDC_Transmit_Blocking() never touches the endpoint from an ISR that
+     * preempted this one. Kept in USER CODE so a CubeMX regen can't undo it.
+     * (Also used by the bootloader, which only has USB + SysTick.) */
+    HAL_NVIC_SetPriority(USB_LP_IRQn, 2, 0);
   /* USER CODE END USB_MspInit 1 */
   }
 }

@@ -23,12 +23,15 @@
 
 /* USER CODE BEGIN INCLUDE */
 #include "stm32g4xx_hal.h"
+#include <string.h>   /* memcpy (CDC_Transmit_Blocking static-buffer copy) */
 
 /* CDC RX ring buffer for byte-by-byte consumption by CLI */
 #define CDC_RX_RING_SIZE  1024
 static volatile uint8_t  cdc_rx_ring[CDC_RX_RING_SIZE];
 static volatile uint16_t cdc_rx_head = 0;  /* ISR writes here */
 static volatile uint16_t cdc_rx_tail = 0;  /* main loop reads here */
+static volatile uint8_t  cdc_rx_overflow = 0;  /* [FIX 2026-11-15] set by ISR when a byte was dropped */
+static volatile uint8_t  cdc_tx_lock = 0;      /* [FIX 2026-11-15] UserTxBufferFS owner (main ctx) */
 /* USER CODE END INCLUDE */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -281,9 +284,13 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   /* Push received bytes into ring buffer for CLI consumption */
   for (uint32_t i = 0; i < *Len; i++) {
     uint16_t next = (cdc_rx_head + 1) % CDC_RX_RING_SIZE;
-    if (next != cdc_rx_tail) {  /* drop on overflow */
+    if (next != cdc_rx_tail) {
       cdc_rx_ring[cdc_rx_head] = Buf[i];
       cdc_rx_head = next;
+    } else {
+      /* [FIX 2026-11-15] drop on overflow, but record it so the CLI can
+       * discard the damaged line instead of executing a spliced command. */
+      cdc_rx_overflow = 1U;
     }
   }
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
@@ -358,18 +365,41 @@ int16_t CDC_RxGetByte(void)
 }
 
 /**
-  * @brief  Blocking CDC transmit with timeout.
-  *         Waits for any previous TX to finish, sends data, then waits for
-  *         this transfer to complete before returning.
+  * @brief  Read-and-clear the RX overflow flag.
+  * @retval 1 if at least one received byte was dropped since the last call
+  */
+uint8_t CDC_RxTakeOverflow(void)
+{
+  uint8_t o = cdc_rx_overflow;
+  if (o) cdc_rx_overflow = 0U;
+  return o;
+}
+
+/**
+  * @brief  CDC transmit with timeout (waits only for the PREVIOUS transfer).
+  *
+  * [FIX 2026-11-15] Reworked:
+  *  - The data is copied into the static UserTxBufferFS before it is handed
+  *    to the endpoint, so a transfer that is still in flight (e.g. after a
+  *    timeout with a host that stopped reading) can never reference a
+  *    caller's stack buffer that has gone out of scope. Because of the copy
+  *    we no longer wait for our own transfer to finish — the next call waits
+  *    for it instead, which also shortens main-loop stalls.
+  *  - From exception context (__get_IPSR() != 0) the function makes ONE
+  *    non-blocking attempt and returns. HAL_GetTick() does not advance inside
+  *    SysTick (where the PD tick runs), so the old wait loop could spin
+  *    forever there with a host attached but not reading (-> IWDG reset).
+  *    The ISR attempt is also skipped when it preempted the USB IRQ itself or
+  *    a main-context call that owns the TX buffer (cdc_tx_lock).
+  *  - Messages longer than the TX buffer are sent in chunks (main context).
   * @param  Buf: Buffer of data to send
   * @param  Len: Number of bytes
-  * @param  timeout_ms: Max wait time in milliseconds
-  * @retval USBD_OK on success, USBD_BUSY on timeout
+  * @param  timeout_ms: Max wait for the previous transfer, in milliseconds
+  * @retval USBD_OK when queued, USBD_BUSY on timeout / endpoint busy,
+  *         USBD_FAIL when no host is attached
   */
 uint8_t CDC_Transmit_Blocking(const uint8_t* Buf, uint16_t Len, uint32_t timeout_ms)
 {
-  uint32_t start = HAL_GetTick();
-  uint8_t result;
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceFS.pClassData;
   if (hcdc == NULL) return USBD_FAIL;
 
@@ -380,23 +410,37 @@ uint8_t CDC_Transmit_Blocking(const uint8_t* Buf, uint16_t Len, uint32_t timeout
   if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED || !s_cdc_host_dtr) {
     return USBD_FAIL;
   }
+  if (Len == 0U) return USBD_OK;
 
-  /* Wait for previous TX to complete */
-  while (hcdc->TxState != 0) {
-    if ((HAL_GetTick() - start) >= timeout_ms) return USBD_BUSY;
+  if (__get_IPSR() != 0U) {
+    /* Exception context: single non-blocking attempt, truncated to one buffer. */
+    if (cdc_tx_lock || NVIC_GetActive(USB_LP_IRQn) || hcdc->TxState != 0U) {
+      return USBD_BUSY;
+    }
+    uint16_t n = (Len > APP_TX_DATA_SIZE) ? (uint16_t)APP_TX_DATA_SIZE : Len;
+    memcpy(UserTxBufferFS, Buf, n);
+    USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, n);
+    return USBD_CDC_TransmitPacket(&hUsbDeviceFS);
   }
 
-  USBD_CDC_SetTxBuffer(&hUsbDeviceFS, (uint8_t*)Buf, Len);
-  result = USBD_CDC_TransmitPacket(&hUsbDeviceFS);
-  if (result != USBD_OK) return result;
-
-  /* Wait for THIS transfer to complete before returning.  Callers pass
-   * stack buffers; for transfers > 64 bytes the USB IRQ keeps reading from
-   * Buf packet-by-packet after USBD_CDC_TransmitPacket() returns, so
-   * returning early lets the buffer go out of scope while the endpoint is
-   * still reading it (use-after-free). Same timeout budget as above. */
-  while (hcdc->TxState != 0) {
-    if ((HAL_GetTick() - start) >= timeout_ms) return USBD_BUSY;
+  uint32_t start = HAL_GetTick();
+  while (Len > 0U) {
+    /* Take the buffer lock BEFORE checking TxState, so an ISR attempt can't
+     * slip in between the check and our copy. */
+    for (;;) {
+      cdc_tx_lock = 1U;
+      if (hcdc->TxState == 0U) break;          /* keep the lock */
+      cdc_tx_lock = 0U;
+      if ((HAL_GetTick() - start) >= timeout_ms) return USBD_BUSY;
+    }
+    uint16_t n = (Len > APP_TX_DATA_SIZE) ? (uint16_t)APP_TX_DATA_SIZE : Len;
+    memcpy(UserTxBufferFS, Buf, n);
+    USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, n);
+    uint8_t result = USBD_CDC_TransmitPacket(&hUsbDeviceFS);
+    cdc_tx_lock = 0U;
+    if (result != USBD_OK) return result;
+    Buf += n;
+    Len = (uint16_t)(Len - n);
   }
   return USBD_OK;
 }
