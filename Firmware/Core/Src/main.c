@@ -344,6 +344,8 @@ static void I2C3_BusRecover(void);
 static void ocp_handle_trip(uint8_t fault_source);  /* rev 1.4: called from EXTI + main loop */
 static void comp_ovp_arm(void);                     /* COMP1 OVP confirm-before-latch */
 static void tpd_flt_arm(void);                      /* TPD4S480 FLT confirm-before-latch */
+static volatile uint32_t g_comp_ovp_pending_tick;   /* tentative defs — see confirm-before-latch */
+static volatile uint32_t g_tpd_flt_pending_tick;
 static void OVP_RefreshHw(void);                    /* COMP1/DAC1 ESD self-heal */
 void OVP_SaveCompConfig(void);
 
@@ -1320,7 +1322,7 @@ int main(void)
            * FRESH tick for the suppression window (the loop-top `now` may be stale
            * enough to expire it before SHDN rises, letting the inrush trip). */
           if (ocp_retry_pending && !g_hw_fault) {
-              g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
+              Fault_SuppressFor(OCP_RETRY_SUPPRESS_MS);
               ocp_retry_pending = 0;
               ocp_retry_count++;
               HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
@@ -2303,6 +2305,37 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 /* ---------------------------------------------------------------------------
+ * Fault-suppression window + fault clear (single owners, 2026-11-15).
+ * All writers go through Fault_SuppressFor(): it only EXTENDS the window
+ * (a short enable/disable window can no longer truncate a running 2 s PDO
+ * window). Wrap safety: Fault_ConfirmTick() re-anchors a deadline that
+ * expired more than ~12 days ago, so the signed (until - now) > 0 tests used
+ * everywhere can never read a long-expired deadline as "suppressed" again.
+ * ---------------------------------------------------------------------------*/
+void Fault_SuppressFor(uint32_t ms) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint32_t now = HAL_GetTick();
+    uint32_t until = now + ms;
+    if ((int32_t)(g_fault_suppress_until - now) <= 0 ||      /* not active */
+        (int32_t)(until - g_fault_suppress_until) > 0)       /* or later   */
+        g_fault_suppress_until = until;
+    __set_PRIMASK(primask);
+}
+
+void Fault_Clear(void) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    g_hw_fault = 0;
+    g_fault_source = FAULT_NONE;
+    g_fault_pending_beep = 0;
+    g_comp_ovp_pending_tick = 0U;
+    g_tpd_flt_pending_tick = 0U;
+    __set_PRIMASK(primask);
+    INA228_ClearAlertLatch(&g_ina);   /* I2C — outside the critical section */
+}
+
+/* ---------------------------------------------------------------------------
  * Output Enable / Disable — controls LTC4368 via PA1 (LTC4368_SHDN).
  * High = enabled (SHDN de-asserted), Low = disabled (SHDN asserted).
  * Switched from TIM15 CH1N PWM to plain GPIO for reliable bringup.
@@ -2312,7 +2345,7 @@ void Output_Enable(void) {
      * gap matches the later ones (retuned 2026-10-09, was 1000U; a latched FLT
      * is only discovered when this closes, see OCP retry comments). PDO
      * transitions keep their own longer windows (axxpd_main/cli). */
-    g_fault_suppress_until = HAL_GetTick() + OCP_RETRY_SUPPRESS_MS;
+    Fault_SuppressFor(OCP_RETRY_SUPPRESS_MS);
     g_hw_fault = 0;
     g_fault_source = FAULT_NONE;
     ocp_retry_count = 0;
@@ -2382,7 +2415,7 @@ uint8_t Output_Enable_Guarded(void) {
  * Safe to call from COMP1/EXTI ISR context. Sets g_save_on_disable
  * so the main loop can do the deferred settings save. */
 void Output_Disable_ISR(void) {
-    g_fault_suppress_until = HAL_GetTick() + 500U;
+    Fault_SuppressFor(500U);
     /* Drive SHDN low via PA1 GPIO */
     HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_RESET);
     /* Enable bleed resistor to discharge output caps */
@@ -2404,7 +2437,7 @@ void Output_Disable_ISR(void) {
 void Output_Disable(void) {
     /* Suppress fault ISRs during discharge transient — the LM5166 PGOOD
      * and COMP1 OVP can glitch as the output caps discharge. */
-    g_fault_suppress_until = HAL_GetTick() + 500U;
+    Fault_SuppressFor(500U);
     /* Drive SHDN low via PA1 GPIO */
     GPIO_InitTypeDef gpio = {0};
     gpio.Pin = LTC4368_SHDN_Pin;
@@ -2628,6 +2661,14 @@ static void tpd_flt_confirm_tick(uint32_t now) {   /* IRQs masked by caller */
 
 /* SysTick (1 ms) entry for both confirm-before-latch paths. */
 void Fault_ConfirmTick(void) {
+    {   /* suppression-deadline wrap guard (see Fault_SuppressFor) */
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        uint32_t now = HAL_GetTick();
+        if ((int32_t)(now - g_fault_suppress_until) > 0x40000000)
+            g_fault_suppress_until = now;
+        __set_PRIMASK(primask);
+    }
     OVP_CompConfirmTick();
     uint32_t primask = __get_PRIMASK();
     __disable_irq();

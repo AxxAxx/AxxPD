@@ -79,7 +79,9 @@ void Output_Enable(void);
 uint8_t Output_Enable_Guarded(void);  /* CLI/remote: 0=OK, 1=toggle cooldown, 2=thermal */
 void Output_Disable(void);
 void OVP_CompConfirmTick(void);  /* COMP1 OVP confirm-before-latch (called by Fault_ConfirmTick) */
-void Fault_ConfirmTick(void);    /* SysTick 1 ms: COMP1 OVP + TPD4S480 FLT confirm-before-latch */
+void Fault_ConfirmTick(void);
+void Fault_SuppressFor(uint32_t ms);   /* extend (never shorten) the fault-suppression window */
+void Fault_Clear(void);                /* acknowledge/clear a latched fault (CLI clear, UI ack) */    /* SysTick 1 ms: COMP1 OVP + TPD4S480 FLT confirm-before-latch */
 void Output_Disable_ISR(void);  /* ISR-safe: GPIO+bleed only, defers flash save */
 void OVP_SetThreshold(uint32_t vbus_max_mv);
 uint8_t get_hw_version(void);

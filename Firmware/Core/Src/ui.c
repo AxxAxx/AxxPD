@@ -1652,9 +1652,7 @@ void UI_HandleButton(ButtonEvent_t event)
      * and re-asserts, FaultLog_Push bumps g_fault_seq and the overlay returns. */
     if (UI_FaultActive() && event == BTN_SEL_PRESS) {
         s_fault_acked_seq = g_fault_seq;
-        g_hw_fault = 0;
-        g_fault_source = FAULT_NONE;
-        INA228_ClearAlertLatch(&g_ina);
+        Fault_Clear();
         return;
     }
     if (UI_FaultActive()) return;  /* swallow all buttons during fault */

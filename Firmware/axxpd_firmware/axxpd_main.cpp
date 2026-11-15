@@ -38,6 +38,8 @@
 #include "pd/pe.h"
 #include "pd/tc.h"
 #include "pd/data_objects.h"
+
+extern "C" void Fault_SuppressFor(uint32_t ms);   /* main.c — extend-only fault-suppression window */
 #include "pd/pe_defs.h"
 #include "pd/utils/dobj_utils.h"
 
@@ -404,8 +406,7 @@ extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
      * ramp (~30 ms per spec) + inrush / cap settling.
      * Hardware protection (LTC4368 OVP/OCP latch) is NOT affected and
      * remains active at all times. */
-    extern volatile uint32_t g_fault_suppress_until;
-    g_fault_suppress_until = HAL_GetTick() + 1000U;
+    Fault_SuppressFor(1000U);
     s_opc_pending  = 1;
     s_opc_target_mv = mv;
     /* Snapshot the contract present now so OPC can tell a fresh contract from
@@ -503,8 +504,7 @@ extern "C" uint8_t axxpd_is_opc_done(void) {
 
 extern "C" void axxpd_request_pdo_position(uint8_t position) {
     if (!s_dpm) return;
-    extern volatile uint32_t g_fault_suppress_until;
-    g_fault_suppress_until = HAL_GetTick() + 2000U;
+    Fault_SuppressFor(2000U);
     s_opc_pending = 1;
     s_opc_target_mv = 0;
     /* Snapshot the current contract; OPC completes when a contract distinct

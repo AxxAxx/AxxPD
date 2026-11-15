@@ -1126,7 +1126,7 @@ static void selftest_tick() {
         }
 
         // Suppress faults during PDO transition (inrush from voltage change)
-        g_fault_suppress_until = HAL_GetTick() + 2000U;
+        Fault_SuppressFor(2000U);
 
         // Re-assert the bleed in case an OCP retry cleared it mid-run
         HAL_GPIO_WritePin(BLEED_CTRL_GPIO_Port, BLEED_CTRL_Pin, GPIO_PIN_SET);
@@ -1484,9 +1484,7 @@ static void do_protect_status() {
 
 // do_protect_clear() — clear latched faults
 static void do_protect_clear() {
-    g_hw_fault    = 0;
-    g_fault_source = 0;
-    INA228_ClearAlertLatch(&g_ina);
+    Fault_Clear();
     out("Faults cleared\r\n");
 }
 
@@ -1902,14 +1900,7 @@ static bool try_shortcut(char* line) {
 
     // clear — acknowledge/clear any active fault
     if (match1(cmd, "CLEAR")) {
-        g_hw_fault = 0;
-        g_fault_source = 0;
-        /* [FIX 2026-11-14] was = 0: after 2^31 ms uptime (~24.8 d) the signed
-         * compare (0 - now) > 0 reads as "suppressed" -> all fault paths off. */
-        g_fault_suppress_until = HAL_GetTick();
-        extern volatile uint8_t g_fault_pending_beep;
-        g_fault_pending_beep = 0;
-        INA228_ClearAlertLatch(&g_ina);
+        Fault_Clear();   /* masked; leaves the suppression window alone */
         out("Fault cleared\r\n");
         return true;
     }
@@ -2614,7 +2605,7 @@ static bool try_shortcut(char* line) {
             // Arm trigger first (this also sets NEW_POWER_LEVEL - harmless;
             // the EPR_MODE_ENTRY request is processed first in SNK_Ready).
             s_dpm->trigger_by_position(static_cast<uint8_t>(n));
-            g_fault_suppress_until = HAL_GetTick() + 2000U;
+            Fault_SuppressFor(2000U);
             if (!s_pe->is_in_epr_mode()) {
                 reset_epr_fail_tracker();
                 user_wants_epr = true;
@@ -2640,7 +2631,7 @@ static bool try_shortcut(char* line) {
         }
         s_dpm->trigger_by_position(static_cast<uint8_t>(n));
         /* Suppress fault detection during VBUS transition (inrush trips LTC4368) */
-        g_fault_suppress_until = HAL_GetTick() + 2000U;
+        Fault_SuppressFor(2000U);
         // Restore default OCP (PPS CC override no longer active)
         INA228_SetAlertOverCurrent(&g_ina, (float)Settings_GetOcpMa() / 1000.0f);
         char b[56]; snprintf(b, sizeof(b), "Requesting Fixed PDO %u\r\n", (unsigned)n);
