@@ -268,6 +268,7 @@ void SysTick_Handler(void)
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
   /* USER CODE BEGIN SysTick_IRQn 1 */
+  Fault_ConfirmTick();     /* [FIX 2026-11-14/15] COMP1 OVP + TPD4S480 FLT confirm-before-latch */
 
   /* USER CODE END SysTick_IRQn 1 */
 }

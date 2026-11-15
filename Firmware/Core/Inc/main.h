@@ -78,6 +78,8 @@ void Error_Handler(void);
 void Output_Enable(void);
 uint8_t Output_Enable_Guarded(void);  /* CLI/remote: 0=OK, 1=toggle cooldown, 2=thermal */
 void Output_Disable(void);
+void OVP_CompConfirmTick(void);  /* COMP1 OVP confirm-before-latch (called by Fault_ConfirmTick) */
+void Fault_ConfirmTick(void);    /* SysTick 1 ms: COMP1 OVP + TPD4S480 FLT confirm-before-latch */
 void Output_Disable_ISR(void);  /* ISR-safe: GPIO+bleed only, defers flash save */
 void OVP_SetThreshold(uint32_t vbus_max_mv);
 uint8_t get_hw_version(void);
@@ -105,6 +107,7 @@ extern volatile float g_peak_power_w;
 /* 12 = FAULT_INA_SENSOR (defined in main.c) */
 #define FAULT_INA310          13   /* INA310 fast-trip overcurrent (hardware rev 1.4) */
 #define FAULT_VOUT_LOST       14   /* output collapsed while ON — a tier cut it but its alert was missed (defense-in-depth) */
+#define FAULT_SW_OVP          15   /* contract-relative software OVP (INA228, 1 s sustained) — split from FAULT_COMP_OVP */
 
 #define FAULT_LOG_SIZE  8
 

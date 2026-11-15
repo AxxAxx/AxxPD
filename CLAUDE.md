@@ -11,7 +11,34 @@ to `reboot` first.
 
 ---
 
-## CURRENT STATUS — read this first (2026-10-30, single branch `main`)
+## ESD enclosure-touch fix (2026-11-15) — newest
+
+Symptom: touching the metal enclosure after walking on carpet latched the output off. Reproduced
+and captured over CLI: **`COMP1_OVP`** and **`TPD4S480`** — both ISRs latched on a single edge.
+Fix (`main.c`, see `[FIX 2026-11-14/15]`): **confirm-before-latch** driven from
+`Fault_ConfirmTick()` in `SysTick_Handler` (1 ms). COMP1: IRQ only arms; level-based confirm,
+latch if high ≥2 ticks (`ovplatch=1`) or 5 glitches/100 ms (`ovplatch=2`). The first version's
+~16 µs instant-latch stage was REMOVED after a piezo spark held COMP1 high longer than that —
+**owner-approved trade-off: COMP1 OVP response µs → 1–2 ms** (LTC4368 HW OVP ~55 V still µs;
+default user OVP = 55 V). TPD4S480 FLT: edge-armed, confirm low ≥5 ms, burst latch; a pending
+TPD trip is HELD (not cleared) across suppression windows and re-checked when they close.
+ESD self-heal: `ovp_chain_check_heal()` compares DAC1 DHR/DOR/EN and the whole COMP1 CSR against
+the commanded/golden values (saved by `OVP_SaveCompConfig()` after init; raw register writes —
+`HAL_COMP_Start` is a no-op once BUSY). Runs every ~100 ms AND right before a sustained COMP1
+latch: if the chain was corrupted it is healed and counted as a glitch instead of latching.
+Counters in `protect status`: `ovpglitches`, `ovplatch`, `ccglitches`. Also: software OVP now
+reports its own `FAULT_SW_OVP` (15, "OVP (Software)" / `SW_OVP`); CLI `clear` no longer sets
+`g_fault_suppress_until = 0` (24.8-day signed-wrap bug).
+Piezo test result: ~23+23 spikes rejected with output ON; one sustained (>1 ms) COMP1 upset
+after 10–15 direct close hits remains. **Rest is hardware (next spin):** RC on PB1 V_SENSE,
+external pull-up + cap on TPD FLT (PF1 has internal pull-up only), enclosure bond at H4 →
+1 MΩ ‖ 4.7 nF ≥2 kV (currently hard GND), verify anodizing contact at the screw.
+Still open in firmware: INA228 ALERT EXTI has the same single-edge pattern (no ESD trip seen).
+Self-test on the current bench charger (SPR only, 6 PDOs): 43–44/47 — EPR n/a, PPS-min reads high
+(no-load cap decay), and **`setpdo 3` (Fixed 12 V) intermittently lands at 5 V**. A/B-tested:
+identical on the pre-change `68c3928` build → pre-existing PD/charger behavior, not this fix.
+
+## STATUS 2026-10-30 (single branch `main`)
 
 **Branches consolidated to ONE `main`** (was `rev1_4_ready`; `hardware_1_4` / `shunt-3m4` / old
 `main` merged and deleted; **`pd-trace` merged in** — PD message trace + dashboard v1.3 with CSV

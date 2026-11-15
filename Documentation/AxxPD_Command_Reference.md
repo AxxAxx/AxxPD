@@ -69,7 +69,7 @@ Short, human-friendly commands for interactive use. These are the primary interf
 | `list all` | List all PDOs including EPR (auto-enters EPR if capable) | Includes PDO8+ |
 | `ct` (alias `contract`) | Show the active contract | `PDO4,FIXED,20.000V,3.000A,SPR` |
 | `meas` | Measured V, I, die/NTC temperatures + I2C diagnostics | `V=20.012 I=0.000 Tdie=32.5C Tntc=28.3C i2c=0 s=32 e=0x0` |
-| `fault` (alias `faults`) | Show fault status (same as `protect status`) | `fault=0 src=0` |
+| `fault` (alias `faults`) | Show fault status (same as `protect status`) | `fault=0 src=0` (+ counter lines) |
 | `help` / `h` / `?` | Print built-in command reference | |
 
 **`meas` format:** `V=%.3f I=%.3f Tdie=%.1f<u> Tntc=%.1f<u> i2c=%d s=%lu e=0x%lX` where `<u>` is `C` or `F` per the temperature-unit setting, `i2c` is the HAL status of the INA228 read, and `s`/`e` are the I2C peripheral state and error code. Note that `meas` does **not** report power, Wh or Ah -- use `:MEAS:ALL?` (CSV incl. W/Wh/Ah) or `stream on` for those.
@@ -124,6 +124,19 @@ set 9V 2A               # auto-select with current limit
 | `protect clear` | Clear fault latch |
 
 `prot` is accepted for `protect`; `stat` and `clr` are accepted for the `status` / `clear` sub-commands. Thresholds persist to flash settings; `:CONF:OCP?` / `:CONF:OVP?` query the stored values.
+
+**`protect status` output** (four lines):
+
+```
+fault=<0|1> src=<n> [NAME]
+fasttrips=<n>                  INA310 fast-trip events since boot
+ovpglitches=<n> ovplatch=<n>   COMP1 OVP transients rejected; last OVP latch reason (0 none, 1 sustained, 2 glitch burst)
+ccglitches=<n>                 TPD4S480 CC-protection FLT transients rejected
+```
+
+`NAME` is one of `INA228_OCP`, `COMP1_OVP` (hardware comparator OVP), `SW_OVP` (contract-relative software OVP, 1 s sustained), `LTC4368`, `INA310_FASTTRIP`, `VOUT_LOST`, `TPD4S480`, `LM5166_PG`, `OPP`, `TIMER`, `AH_LIMIT`, `WH_LIMIT`, `CHARGE_COMPLETE`, `THERMAL`.
+
+COMP1 OVP and TPD4S480 faults are *confirmed before latching* (ESD immunity): a COMP1 trip must persist ≥1–2 ms (or 5 transients within 100 ms) and a TPD4S480 FLT ≥5 ms; shorter transients are discarded and counted in `ovpglitches` / `ccglitches`. The LTC4368 hardware OVP (~55 V) still acts in microseconds.
 
 ### Sequences
 

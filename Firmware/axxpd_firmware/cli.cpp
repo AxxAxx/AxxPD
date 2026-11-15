@@ -1450,6 +1450,9 @@ static void do_protect_ovp(const char* arg) {
 
 // do_protect_status() — report active faults from g_fault_source
 extern volatile uint32_t g_ina310_trip_count;  /* rev 1.4 fast-trip event counter */
+extern volatile uint32_t g_comp_ovp_glitches;  /* COMP1 OVP transients rejected by confirm */
+extern volatile uint32_t g_tpd_flt_glitches;   /* TPD4S480 FLT transients rejected by confirm */
+extern volatile uint8_t  g_comp_ovp_latch_why; /* last COMP1 latch: 1=sustained, 2=burst */
 
 static void do_protect_status() {
     char b[80];
@@ -1460,6 +1463,7 @@ static void do_protect_status() {
     else if (g_fault_source == FAULT_LTC4368)    out(" LTC4368");
     else if (g_fault_source == FAULT_INA310)     out(" INA310_FASTTRIP");
     else if (g_fault_source == FAULT_VOUT_LOST)  out(" VOUT_LOST");
+    else if (g_fault_source == FAULT_SW_OVP)     out(" SW_OVP");
     else if (g_fault_source == FAULT_TPD4S480)   out(" TPD4S480");
     else if (g_fault_source == FAULT_LM5166_PGOOD) out(" LM5166_PG");
     else if (g_fault_source == FAULT_OPP)        out(" OPP");
@@ -1470,6 +1474,11 @@ static void do_protect_status() {
     else if (g_fault_source == FAULT_THERMAL)    out(" THERMAL");
     outln();
     snprintf(b, sizeof(b), "fasttrips=%lu", (unsigned long)g_ina310_trip_count);
+    out(b); outln();
+    snprintf(b, sizeof(b), "ovpglitches=%lu ovplatch=%u", (unsigned long)g_comp_ovp_glitches,
+             (unsigned)g_comp_ovp_latch_why);
+    out(b); outln();
+    snprintf(b, sizeof(b), "ccglitches=%lu", (unsigned long)g_tpd_flt_glitches);
     out(b); outln();
 }
 
@@ -1895,7 +1904,9 @@ static bool try_shortcut(char* line) {
     if (match1(cmd, "CLEAR")) {
         g_hw_fault = 0;
         g_fault_source = 0;
-        g_fault_suppress_until = 0;
+        /* [FIX 2026-11-14] was = 0: after 2^31 ms uptime (~24.8 d) the signed
+         * compare (0 - now) > 0 reads as "suppressed" -> all fault paths off. */
+        g_fault_suppress_until = HAL_GetTick();
         extern volatile uint8_t g_fault_pending_beep;
         g_fault_pending_beep = 0;
         INA228_ClearAlertLatch(&g_ina);

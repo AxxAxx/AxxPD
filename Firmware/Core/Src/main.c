@@ -342,6 +342,10 @@ static void MX_DAC1_Init(void);
 /* USER CODE BEGIN PFP */
 static void I2C3_BusRecover(void);
 static void ocp_handle_trip(uint8_t fault_source);  /* rev 1.4: called from EXTI + main loop */
+static void comp_ovp_arm(void);                     /* COMP1 OVP confirm-before-latch */
+static void tpd_flt_arm(void);                      /* TPD4S480 FLT confirm-before-latch */
+static void OVP_RefreshHw(void);                    /* COMP1/DAC1 ESD self-heal */
+void OVP_SaveCompConfig(void);
 
 /* (rev 1.4 latch mode) Release the INA310's latched CMPOUT / gate clamp by
  * pulsing RST low, then return to latch mode. Call ONLY while the output is
@@ -596,6 +600,7 @@ int main(void)
       OVP_SetThreshold(ovp_mv > 0 ? ovp_mv : 55000);
   }
   HAL_COMP_Start(&hcomp1);
+  OVP_SaveCompConfig();   /* [FIX 2026-11-15] golden COMP1 CSR for ESD self-heal */
 
   /* --- OCP hardware setup (apply saved INA228 alert threshold) --- */
   /* Arm the ALERT-pin backup OCP layer: INA228_Init's soft reset left the
@@ -970,10 +975,10 @@ int main(void)
                       else if ((now - swovp_since) >= OVP_SW_SUSTAIN_MS) {
                           swovp_since = 0U;
                           g_hw_fault = 1;
-                          g_fault_source = FAULT_COMP_OVP;
+                          g_fault_source = FAULT_SW_OVP;   /* was FAULT_COMP_OVP (ambiguous) */
                           Output_Disable();
                           g_fault_pending_beep = 1;
-                          FaultLog_Push(FAULT_COMP_OVP,
+                          FaultLog_Push(FAULT_SW_OVP,
                                         (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
                                         (uint16_t)(g_ina_reading.current_a * 1000.0f));
                       }
@@ -1410,14 +1415,18 @@ int main(void)
           (int32_t)(g_fault_suppress_until - now) <= 0 &&
           (int32_t)(now - g_fault_suppress_until) < 200) {
           if (HAL_COMP_GetOutputLevel(&hcomp1) == COMP_OUTPUT_LEVEL_HIGH) {
-              g_hw_fault = 1;
-              g_fault_source = FAULT_COMP_OVP;
-              Output_Disable_ISR();
-              g_fault_pending_beep = 1;
-              FaultLog_Push(FAULT_COMP_OVP,
-                            (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                            (uint16_t)(g_ina_reading.current_a * 1000.0f));
+              /* [FIX 2026-11-14] single sample — route through the same
+               * confirm-before-latch as the IRQ (ESD false-trip fix). */
+              __disable_irq();
+              comp_ovp_arm();
+              __enable_irq();
           }
+      }
+
+      /* [FIX 2026-11-15] OVP comparator-chain ESD self-heal, every ~100 ms. */
+      {
+          static uint32_t s_ovp_refresh_t = 0U;
+          if ((now - s_ovp_refresh_t) >= 100U) { s_ovp_refresh_t = now; OVP_RefreshHw(); }
       }
 
       /* (rev 1.4 latch mode) The transparent-mode verify-before-latch block that
@@ -2428,6 +2437,8 @@ void Output_Disable(void) {
  * V_SENSE (PB1) feeds COMP1_INP through a resistor divider.
  * DAC sets the reference voltage that COMP1 compares against.
  * ---------------------------------------------------------------------------*/
+static volatile uint32_t s_ovp_dac_code = 4095U;   /* last commanded threshold code */
+
 void OVP_SetThreshold(uint32_t vbus_max_mv) {
     /* DAC output voltage = vbus_max_mv * divider_ratio
      * DAC code = (dac_voltage / VREF) * 4095
@@ -2435,22 +2446,207 @@ void OVP_SetThreshold(uint32_t vbus_max_mv) {
     float dac_v = (float)vbus_max_mv / 1000.0f * OVP_DIVIDER_RATIO;
     uint32_t code = (uint32_t)(dac_v / 3.3f * 4095.0f + 0.5f);
     if (code > 4095) code = 4095;
+    s_ovp_dac_code = code;
     HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, code);
 }
 
-/* COMP1 trigger callback — called when V_SENSE > DAC threshold (OVP trip) */
+/* [FIX 2026-11-15] ESD self-heal for the OVP comparator chain (main loop,
+ * ~100 ms). A close-range piezo spark held COMP1 high for >1 ms at a 5 V
+ * output with a 55 V limit — physically impossible as a real OVP, so the
+ * spark upset the COMP1/DAC1 chain. Re-assert the DAC threshold and the
+ * DAC/COMP enables periodically so a corrupted register heals instead of
+ * staying wrong. Idempotent writes; no output glitch. */
+static uint32_t s_comp1_csr_cfg = 0U;   /* golden COMP1 CSR (VALUE bit masked) */
+
+void OVP_SaveCompConfig(void) {
+    s_comp1_csr_cfg = COMP1->CSR & ~COMP_CSR_VALUE;
+}
+
+/* Returns 1 if the COMP1/DAC1 OVP chain matches its commanded config, else
+ * rewrites it and returns 0. Raw register access only (HAL_COMP_Start is a
+ * no-op once the handle is BUSY). Safe from SysTick with IRQs masked and
+ * from the main loop: hdac1/hcomp1 are never written from another ISR. */
+static int ovp_chain_check_heal(void) {
+    int ok = 1;
+    uint32_t code = s_ovp_dac_code;
+    if ((DAC1->DHR12R1 & 0xFFFU) != code || (DAC1->DOR1 & DAC_DOR1_DACC1DOR) != code) {
+        DAC1->DHR12R1 = code;              /* TEN=0: also reloads DOR */
+        ok = 0;
+    }
+    if ((DAC1->CR & DAC_CR_EN1) == 0U) { DAC1->CR |= DAC_CR_EN1; ok = 0; }
+    if (s_comp1_csr_cfg != 0U && (COMP1->CSR & COMP_CSR_LOCK) == 0U &&
+        (COMP1->CSR & ~COMP_CSR_VALUE) != s_comp1_csr_cfg) {
+        COMP1->CSR = s_comp1_csr_cfg;
+        ok = 0;
+    }
+    return ok;
+}
+
+static void OVP_RefreshHw(void) {
+    (void)ovp_chain_check_heal();
+}
+
+/* [FIX 2026-11-14] COMP1 OVP confirm-before-latch (ESD false trip).
+ * Touching the metal enclosure after walking on carpet latched "OVP (COMP1)"
+ * on the bench: the discharge bounces the board ground for ~100s of ns and
+ * the unfiltered rising-edge IRQ latched on that single spike (at low OVP
+ * settings the PB1 trip point is only ~0.3 V; ~1.2 V at the 55 V default).
+ * Two stages:
+ *  1. IRQ: arm a pending trip only (see HAL_COMP_TriggerCallback for why the
+ *     original ~16 us instant-latch stage was removed).
+ *  2. SysTick (1 ms): LEVEL-based, not edge-based — COMP1 HIGH while the
+ *     output is on/unsuppressed arms a pending trip even if its edge was lost
+ *     (e.g. inside a PDO-transition window); still HIGH on the next 1 ms
+ *     samples (>=1-2 ms persistence) -> latch. A LOW sample discards it and
+ *     counts a glitch; a burst of COMP_OVP_BURST_N glitches within
+ *     COMP_OVP_BURST_MS also latches (OVP chattering at the threshold). */
+#define COMP_OVP_CONFIRM_MS   2U
+#define COMP_OVP_BURST_N      5U
+#define COMP_OVP_BURST_MS     100U
+static volatile uint32_t g_comp_ovp_pending_tick = 0U;  /* 0 = none armed */
+volatile uint32_t g_comp_ovp_glitches = 0U;             /* rejected transients (lifetime) */
+volatile uint8_t  g_comp_ovp_latch_why = 0U;            /* last latch: 1=sustained high, 2=glitch burst */
+static uint32_t s_comp_ovp_burst_n = 0U, s_comp_ovp_burst_t0 = 0U;
+
+/* Caller must have IRQs masked. */
+static void comp_ovp_latch(uint8_t why) {
+    g_comp_ovp_latch_why = why;
+    g_comp_ovp_pending_tick = 0U;
+    s_comp_ovp_burst_n = 0U;
+    g_hw_fault = 1;
+    g_fault_source = FAULT_COMP_OVP;
+    Output_Disable_ISR();
+    g_fault_pending_beep = 1;
+    FaultLog_Push(FAULT_COMP_OVP,
+                  (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
+                  (uint16_t)(g_ina_reading.current_a * 1000.0f));
+}
+
+static void comp_ovp_arm(void) {
+    if (g_comp_ovp_pending_tick == 0U) {
+        uint32_t now = HAL_GetTick();
+        g_comp_ovp_pending_tick = now ? now : 1U;
+    }
+}
+
+static inline int comp_ovp_active(uint32_t now) {
+    return g_output_enabled && !g_hw_fault &&
+           (int32_t)(g_fault_suppress_until - now) <= 0;
+}
+
+/* Called from SysTick_Handler (lowest priority) every 1 ms. */
+void OVP_CompConfirmTick(void) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint32_t now = HAL_GetTick();
+    if (!comp_ovp_active(now)) {
+        g_comp_ovp_pending_tick = 0U;   /* output off / faulted / transition */
+        __set_PRIMASK(primask);
+        return;
+    }
+    uint8_t high = (HAL_COMP_GetOutputLevel(&hcomp1) == COMP_OUTPUT_LEVEL_HIGH);
+    uint32_t armed = g_comp_ovp_pending_tick;
+    if (armed == 0U) {
+        if (high) comp_ovp_arm();       /* level-based arm: no edge needed */
+    } else if (!high) {
+        g_comp_ovp_pending_tick = 0U;   /* gone again — transient, not OVP */
+        g_comp_ovp_glitches++;
+        if (s_comp_ovp_burst_n == 0U || (now - s_comp_ovp_burst_t0) > COMP_OVP_BURST_MS) {
+            s_comp_ovp_burst_n = 1U;
+            s_comp_ovp_burst_t0 = now;
+        } else if (++s_comp_ovp_burst_n >= COMP_OVP_BURST_N) {
+            comp_ovp_latch(2U);         /* chattering at the threshold = real */
+        }
+    } else if ((now - armed) >= COMP_OVP_CONFIRM_MS) {
+        if (ovp_chain_check_heal()) {
+            comp_ovp_latch(1U);         /* sustained, chain intact — genuine OVP */
+        } else {
+            /* A spark corrupted the DAC/COMP config (held COMP1 high >1 ms at
+             * 5 V out / 55 V limit on the bench). Healed — count, re-arm. */
+            g_comp_ovp_pending_tick = 0U;
+            g_comp_ovp_glitches++;
+        }
+    }
+    __set_PRIMASK(primask);
+}
+
+/* [FIX 2026-11-15] TPD4S480 FLT confirm-before-latch — same ESD scheme as
+ * COMP1 above. FLT (PF1, active-low, internal pull-up only): the falling-edge
+ * EXTI arms a pending trip (edge-only, as before); SysTick re-checks the level
+ * every 1 ms; still low after TPD_FLT_CONFIRM_MS -> latch; high
+ * again first -> transient, counted in g_tpd_flt_glitches. A burst of
+ * TPD_FLT_BURST_N glitches within TPD_FLT_BURST_MS also latches. */
+#define TPD_FLT_CONFIRM_MS   5U
+#define TPD_FLT_BURST_N      5U
+#define TPD_FLT_BURST_MS     100U
+static volatile uint32_t g_tpd_flt_pending_tick = 0U;
+volatile uint32_t g_tpd_flt_glitches = 0U;
+static uint32_t s_tpd_burst_n = 0U, s_tpd_burst_t0 = 0U;
+
+static void tpd_flt_arm(void) {
+    if (g_tpd_flt_pending_tick == 0U) {
+        uint32_t now = HAL_GetTick();
+        g_tpd_flt_pending_tick = now ? now : 1U;
+    }
+}
+
+static void tpd_flt_latch(void) {   /* IRQs masked by caller */
+    g_tpd_flt_pending_tick = 0U;
+    s_tpd_burst_n = 0U;
+    g_hw_fault = 1;
+    g_fault_source = FAULT_TPD4S480;
+    Output_Disable_ISR();
+    g_fault_pending_beep = 1;
+    FaultLog_Push(FAULT_TPD4S480, 0, 0);
+}
+
+static void tpd_flt_confirm_tick(uint32_t now) {   /* IRQs masked by caller */
+    if (!g_output_enabled || g_hw_fault) { g_tpd_flt_pending_tick = 0U; return; }
+    /* Suppression window (PDO/EPR transition, retry, enable): HOLD a pending
+     * trip and re-check once the window closes — FLT is edge-armed, so
+     * clearing it here would lose a fault that stays low (review 2026-11-15). */
+    if ((int32_t)(g_fault_suppress_until - now) > 0) return;
+    uint8_t low = (HAL_GPIO_ReadPin(TPD4S480_FLT_GPIO_Port, TPD4S480_FLT_Pin) == GPIO_PIN_RESET);
+    uint32_t armed = g_tpd_flt_pending_tick;
+    if (armed == 0U) {
+        return;   /* EDGE-armed only (EXTI): a FLT that idles low in some normal
+                   * state was never acted on by the old edge-only code — level
+                   * arming could turn that into a new nuisance latch. */
+    } else if (!low) {
+        g_tpd_flt_pending_tick = 0U;
+        g_tpd_flt_glitches++;
+        if (s_tpd_burst_n == 0U || (now - s_tpd_burst_t0) > TPD_FLT_BURST_MS) {
+            s_tpd_burst_n = 1U;
+            s_tpd_burst_t0 = now;
+        } else if (++s_tpd_burst_n >= TPD_FLT_BURST_N) {
+            tpd_flt_latch();
+        }
+    } else if ((now - armed) >= TPD_FLT_CONFIRM_MS) {
+        tpd_flt_latch();
+    }
+}
+
+/* SysTick (1 ms) entry for both confirm-before-latch paths. */
+void Fault_ConfirmTick(void) {
+    OVP_CompConfirmTick();
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    tpd_flt_confirm_tick(HAL_GetTick());
+    __set_PRIMASK(primask);
+}
+
+/* COMP1 trigger callback (NVIC prio 0) — V_SENSE crossed the DAC threshold.
+ * [FIX 2026-11-15] ARM ONLY. The first version also latched at once if COMP1
+ * stayed high across a ~16 us re-sample; a piezo-spark bench test showed an
+ * ESD hit can hold COMP1 high longer than that (3 sparks rejected, the 4th
+ * latched). All latching is now in OVP_CompConfirmTick (>= 1-2 ms high).
+ * Accepted trade-off (Axel, 2026-11-15): OVP response us -> 1-2 ms. At the
+ * 55 V default the LTC4368 hardware OVP trips at the same level in us; a PD
+ * source's own slew limit makes a fast jump to a low user limit take ~ms
+ * anyway. Proper fix = RC filter on PB1 (next board spin). */
 void HAL_COMP_TriggerCallback(COMP_HandleTypeDef *hcomp) {
     if (hcomp->Instance == COMP1) {
-        if (g_output_enabled && !g_hw_fault &&
-            (int32_t)(g_fault_suppress_until - HAL_GetTick()) <= 0) {
-            g_hw_fault = 1;
-            g_fault_source = FAULT_COMP_OVP;
-            Output_Disable_ISR();
-            g_fault_pending_beep = 1;
-            FaultLog_Push(FAULT_COMP_OVP,
-                          (uint16_t)(g_ina_reading.voltage_v * 1000.0f),
-                          (uint16_t)(g_ina_reading.current_a * 1000.0f));
-        }
+        if (comp_ovp_active(HAL_GetTick())) comp_ovp_arm();
     }
 }
 
@@ -2578,13 +2774,12 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
         (void)0;
     }
     else if (GPIO_Pin == TPD4S480_FLT_Pin) {
-        if (g_output_enabled && !g_hw_fault) {
-            g_hw_fault = 1;
-            g_fault_source = FAULT_TPD4S480;
-            Output_Disable_ISR();
-            g_fault_pending_beep = 1;
-            FaultLog_Push(FAULT_TPD4S480, 0, 0);
-        }
+        /* [FIX 2026-11-15] ESD on the enclosure latched "Fault (TPD4S480)"
+         * (bench-reproduced). Only ARM here; tpd_flt_confirm_tick() latches if
+         * FLT stays low >= TPD_FLT_CONFIRM_MS. The TPD4S480 isolates CC/SBU
+         * in its own hardware (ns) — the firmware output cut is secondary,
+         * so a few ms of confirmation costs no protection. */
+        if (g_output_enabled && !g_hw_fault) tpd_flt_arm();
     }
 }
 
