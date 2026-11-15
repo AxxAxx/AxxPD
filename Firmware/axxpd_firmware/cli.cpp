@@ -3799,6 +3799,7 @@ void cli_poll() {
                 // this line may be spliced across the drop point — discard.
                 while (CDC_RxGetByte() >= 0) {}
                 line_len = 0;
+                line_overflow = true;   // also drop the tail of the cut line
                 out("ERR input overrun - line(s) discarded\r\n");
                 err_push(-363, "Input buffer overrun");
             } else if (line_len > 0) {

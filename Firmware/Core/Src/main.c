@@ -660,6 +660,7 @@ static void fault_latch(uint8_t source, uint16_t mv, uint16_t ma)
 
 static void fault_latch_isr(uint8_t source, uint16_t mv, uint16_t ma)
 {
+    if (g_hw_fault) { Output_Disable_ISR(); return; }   /* first cause wins (callers run masked / at fault-ISR priority) */
     g_hw_fault = 1;
     g_fault_source = source;
     Output_Disable_ISR();
@@ -2022,7 +2023,7 @@ static void MX_ADC3_Init(void)
   hadc3.Init.ScanConvMode = ADC_SCAN_DISABLE;
   hadc3.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   hadc3.Init.LowPowerAutoWait = DISABLE;
-  hadc3.Init.ContinuousConvMode = DISABLE;  /* [FIX 2026-11-15 review] one conversion per ms, started from SysTick (Vbus_SampleTick) — not free-running on the COMP1 pin */
+  hadc3.Init.ContinuousConvMode = DISABLE;  /* [FIX 2026-11-15 review] one conversion per ms, started from SysTick (Fault_ConfirmTick) — not free-running on the COMP1 pin */
   hadc3.Init.NbrOfConversion = 1;
   hadc3.Init.DiscontinuousConvMode = DISABLE;
   hadc3.Init.ExternalTrigConv = ADC_SOFTWARE_START;
@@ -2048,8 +2049,8 @@ static void MX_ADC3_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN ADC3_Init 2 */
-  /* [FIX 2026-11-15] ADC3 free-runs on PB1 (V_SENSE) for Vbus_InputMv(): one
-   * calibration, then continuous conversion (~8 us/sample, 247.5-cycle
+  /* [FIX 2026-11-15] ADC3 samples PB1 (V_SENSE) for Vbus_InputMv(): one
+   * calibration, then one conversion per 1 ms SysTick (~8 us/sample, 247.5-cycle
    * sampling for the ~2.2 kOhm divider source). Measurement ONLY — it never
    * cuts the output: the VBUS-sag analog watchdog removed 2026-10-31 stays
    * removed (the LTC4368 breaker catches that overload first and the AWD cut
@@ -2669,9 +2670,9 @@ static void MX_GPIO_Init(void)
 
 /* ---------------------------------------------------------------------------
  * Fault-suppression window + fault clear (single owners, 2026-11-15).
- * All writers go through Fault_SuppressFor(): it only EXTENDS the window
- * (a short enable/disable window can no longer truncate a running 2 s PDO
- * window). Wrap safety: Fault_ConfirmTick() re-anchors a deadline that
+ * PDO/transition/disable writers use Fault_SuppressFor(): it only EXTENDS the
+ * window. Output_Enable and the OCP retry re-arm use Fault_SuppressExact()
+ * (exact 100 ms, may truncate a PDO window — see Output_Enable). Wrap safety: Fault_ConfirmTick() re-anchors a deadline that
  * expired more than ~12 days ago, so the signed (until - now) > 0 tests used
  * everywhere can never read a long-expired deadline as "suppressed" again.
  * ---------------------------------------------------------------------------*/
