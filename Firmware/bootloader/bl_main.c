@@ -21,7 +21,8 @@
  * because impatient chargers cycle VBUS if the sink's PD stack isn't up
  * fast after attach — observed on the bench):
  *   - app requested bootloader via SRAM mailbox         -> bootloader mode
- *     (checked FIRST, without reading app flash — see the ECC note below)
+ *     (checked FIRST, without reading app flash — see the ECC note below;
+ *     [FIX 2026-11-15] auto-resets after 30 s host silence if no erase began)
  *   - app header/vectors invalid (quick check)          -> bootloader mode
  *   - upload-dirty marker set AND full CRC fails        -> bootloader mode
  *   - otherwise                                         -> jump to app
@@ -59,7 +60,14 @@
 #define BL_CHUNK_MAX        512U
 #define BL_LINE_MAX         64U
 #define BL_CHUNK_TIMEOUT_MS 2000U   /* max wait for a chunk's raw bytes      */
-#define BL_IDLE_EXIT_MS     180000U /* auto-boot valid app after 3 min idle  */
+/* [FIX 2026-11-15] Idle auto-exit (was 3 min, and only for an app_was_valid
+ * that main() could never pass — dead code). Now: leave bootloader mode via a
+ * clean reset after this much host silence, but ONLY when app flash is not
+ * mid-update (see bl_flash_dirty) and either the entry was a mailbox request
+ * (fwup / app ECC-NMI) or an upload was just verified. The reset does NOT
+ * re-arm the mailbox, so the normal boot path decides (jump to a valid app,
+ * or come straight back here when it is invalid — that path never exits). */
+#define BL_IDLE_EXIT_MS     30000U
 #define IWDG_KICK()         (IWDG->KR = 0xAAAAU)
 
 extern USBD_HandleTypeDef hUsbDeviceFS;
@@ -273,6 +281,16 @@ static uint32_t xfer_next_seq;  /* next expected chunk sequence number       */
 static uint8_t  xfer_erased;    /* app region erased for this transfer      */
 static uint8_t  xfer_verified;  /* VERIFY passed — gates BOOT after upload  */
 
+/* [FIX 2026-11-15] Set the moment ERASE starts touching flash (meta marker or
+ * app pages), cleared only when VERIFY has passed and the dirty marker is
+ * erased. Deliberately NOT cleared by xfer_reset(): HELLO/START/ABORT after a
+ * failed erase must not re-enable the idle auto-exit over a broken app. */
+static uint8_t  bl_flash_dirty;
+
+/* [FIX 2026-11-15] Guarded app-flash reads for INFO (see bl_it.c NMI). */
+volatile uint8_t bl_ecc_probe;
+volatile uint8_t bl_ecc_fault;
+
 static void xfer_reset(void)
 {
     xfer_size = xfer_crc = xfer_received = xfer_next_seq = 0U;
@@ -469,6 +487,7 @@ static void handle_verify(void)
         return;
     }
     xfer_verified = 1U;
+    bl_flash_dirty = 0U;               /* [FIX 2026-11-15] image complete    */
     out_str("+VERIFY\r\n");
 }
 
@@ -481,22 +500,52 @@ static void bl_reset(void)
     NVIC_SystemReset();
 }
 
-static void handle_line(char *line, uint8_t app_was_valid)
+/* [FIX 2026-11-15] Guarded flash reads for INFO. USB is already up here; a
+ * torn doubleword makes the NMI handler set bl_ecc_fault and return instead
+ * of resetting, so INFO reports valid=0 rather than killing the session. */
+static void ecc_probe_begin(void)
+{
+    bl_ecc_fault = 0U;
+    bl_ecc_probe = 1U;
+    __DSB();
+}
+
+static uint8_t ecc_probe_end(void)
+{
+    __DSB();                           /* flash reads done before disarming  */
+    __ISB();
+    bl_ecc_probe = 0U;
+    return bl_ecc_fault;
+}
+
+static void handle_line(char *line)
 {
     if (strcmp(line, "HELLO") == 0) {
         xfer_reset();
         out_line("+HELLO AxxPD-BL " BL_VERSION_STR " %u %u\r\n",
                  (unsigned)APP_MAX_SIZE, BL_CHUNK_MAX);
     } else if (strcmp(line, "INFO") == 0) {
+        /* [FIX 2026-11-15] valid= was a boot-time flag that was always 0.
+         * Now computed live with the boot path's rules (quick checks, plus
+         * the full CRC (~35 ms) when the upload-dirty marker is set). */
         const bl_app_header_t *h = app_header();
         char buf[96];
         char ver[sizeof(h->fw_version) + 1];
+        ecc_probe_begin();
+        uint32_t magic = h->magic;
+        uint32_t size  = h->image_size;
         memcpy(ver, h->fw_version, sizeof(h->fw_version));
+        uint8_t valid = (app_quick_valid() &&
+                         (!bl_meta_dirty() || app_crc_valid())) ? 1U : 0U;
+        if (ecc_probe_end()) {
+            valid = 0U;
+            magic = 0U;                /* header bytes may be garbage        */
+        }
         ver[sizeof(h->fw_version)] = '\0';
-        if (h->magic != APP_HDR_MAGIC) ver[0] = '\0';
+        if (magic != APP_HDR_MAGIC) ver[0] = '\0';
         snprintf(buf, sizeof(buf), "+INFO valid=%u ver=%s size=%lu\r\n",
-                 (unsigned)app_was_valid, ver,
-                 (unsigned long)(h->magic == APP_HDR_MAGIC ? h->image_size : 0));
+                 (unsigned)valid, ver,
+                 (unsigned long)(magic == APP_HDR_MAGIC ? size : 0));
         out_str(buf);
     } else if (strncmp(line, "START ", 6) == 0) {
         char *end;
@@ -517,6 +566,7 @@ static void handle_line(char *line, uint8_t app_was_valid)
         }
         /* Mark the upload dirty BEFORE touching the app region — from here
          * until VERIFY clears the marker, every boot runs the full CRC. */
+        bl_flash_dirty = 1U;           /* [FIX 2026-11-15] no idle exit now  */
         if (bl_meta_mark_dirty() != 0) {
             out_str("-ERASE meta\r\n");
             return;
@@ -551,8 +601,11 @@ static void handle_line(char *line, uint8_t app_was_valid)
     }
 }
 
-static void bootloader_mode(uint8_t app_was_valid) __attribute__((noreturn));
-static void bootloader_mode(uint8_t app_was_valid)
+/* [FIX 2026-11-15] Parameter was app_was_valid, but main() only ever got here
+ * with an invalid app (valid apps are jumped to) or via the mailbox with 0 —
+ * it was always 0. It now says whether entry was a mailbox request. */
+static void bootloader_mode(uint8_t requested) __attribute__((noreturn));
+static void bootloader_mode(uint8_t requested)
 {
     HAL_Init();
     bl_clock_config();
@@ -573,7 +626,7 @@ static void bootloader_mode(uint8_t app_was_valid)
                 if (line_len > 0U) {
                     line[line_len] = '\0';
                     line_len = 0U;
-                    handle_line(line, app_was_valid);
+                    handle_line(line);
                 }
             } else if (line_len < BL_LINE_MAX - 1U) {
                 line[line_len++] = (uint8_t)c;
@@ -582,10 +635,16 @@ static void bootloader_mode(uint8_t app_was_valid)
             }
         }
 
-        /* If the app is valid and nobody is talking to us, go back to it —
-         * the user probably aborted the update. Never auto-exit mid-
-         * transfer or when there is no valid app to return to. */
-        if (app_was_valid && xfer_size == 0U &&
+        /* [FIX 2026-11-15] Idle auto-exit. A mailbox entry (fwup whose host
+         * went away, or the app's ECC NMI) used to wait here forever with
+         * the app's last frame frozen on the LCD and dead buttons. Exit via
+         * a clean reset (mailbox NOT re-armed — main() cleared it) so the
+         * normal boot path validates the app and decides. Never while app
+         * flash is mid-update: once ERASE started, only a verified image
+         * clears bl_flash_dirty. A verified upload whose host vanished
+         * before BOOT also exits (either entry mode). An invalid-app entry
+         * with no verified upload never exits — there is nothing to run. */
+        if (!bl_flash_dirty && (requested || xfer_verified) &&
             (uint32_t)(HAL_GetTick() - last_activity) >= BL_IDLE_EXIT_MS) {
             bl_reset();
         }
@@ -606,11 +665,14 @@ int main(void)
     /* A requested entry goes straight to bootloader mode WITHOUT touching
      * app flash: after a torn write, reading the app region raises the ECC
      * NMI (which is what armed the mailbox) — validating here would fault
-     * again before USB ever came up. app_was_valid=0 only disables the
-     * idle auto-exit, which is the safe direction; a power-cycle clears
-     * the mailbox and boots a valid app normally. */
+     * again before USB ever came up. [FIX 2026-11-15] After BL_IDLE_EXIT_MS
+     * of host silence with app flash untouched, bootloader mode resets
+     * WITHOUT re-arming the mailbox and the normal path below decides (a
+     * persistently torn app cycles app -> NMI -> here -> reset every ~30 s,
+     * each window open for an update; an app failing the checks below
+     * stays in bootloader mode for good). */
     if (requested) {
-        bootloader_mode(0U);
+        bootloader_mode(1U);
     }
 
     /* Normal boot must be FAST (~1 ms): the app's PD stack has to answer
@@ -634,7 +696,7 @@ int main(void)
         jump_to_app();
     }
 
-    bootloader_mode(app_ok);
+    bootloader_mode(0U);               /* [FIX 2026-11-15] app invalid here */
 }
 
 /* Referenced by usbd_conf.c — must never hang (IWDG may not be running yet

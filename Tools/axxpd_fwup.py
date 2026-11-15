@@ -20,6 +20,9 @@ Flow:
      bootloader (HELLO answers), skip this step.
   3. Wait for CDC re-enumeration, then run the upload protocol:
      HELLO / START <size> <crc32> / ERASE / DATA chunks / VERIFY / BOOT.
+  4. Wait for the app to come back on the same port and confirm it with
+     *IDN? (reports the running version). The COM name found/given at the
+     start is reused across every reset, so another unit is never picked.
 
 Chunks are retried up to 3x on -DATA errors (the bootloader ACKs an already
 programmed retransmit idempotently, so a lost ACK is safe).
@@ -46,11 +49,14 @@ HDR_MAGIC = 0x50585841  # "AXXP"
 CHUNK = 512             # bootloader BL_CHUNK_MAX
 
 
+def find_ports():
+    return [p.device for p in list_ports.comports()
+            if p.vid == AXXPD_VID and p.pid == AXXPD_PID]
+
+
 def find_port():
-    for p in list_ports.comports():
-        if p.vid == AXXPD_VID and p.pid == AXXPD_PID:
-            return p.device
-    return None
+    ports = find_ports()
+    return ports[0] if ports else None
 
 
 def read_line(ser, timeout_s=3.0):
@@ -123,8 +129,10 @@ def send_fwup(ser):
     raise RuntimeError("no +FWUP/-FWUP reply (is the firmware too old for fwup?)")
 
 
-def enter_bootloader(ser):
-    """Returns an open port with the bootloader answering HELLO."""
+def enter_bootloader(ser, port):
+    """Returns an open port with the bootloader answering HELLO. `port` is the
+    COM name to reopen after each device reset (the unit keeps its name: the
+    USB serial number is the MCU UID in both app and bootloader)."""
     ser.reset_input_buffer()
     ser.write(b"\nHELLO\n")
     line = read_line(ser, timeout_s=1.0)
@@ -157,7 +165,7 @@ def enter_bootloader(ser):
         except (OSError, serial.SerialException):
             pass
         time.sleep(2.0)  # reset (+ possible source hard-reset VBUS cycle)
-        ser = open_port(None, timeout_s=30.0)
+        ser = open_port(port, timeout_s=30.0)  # [FIX 2026-11-15] same unit
         time.sleep(3.0)  # let boot-time PD negotiation settle at 5 V SPR
         print("  re-sending 'fwup'")
         verdict = send_fwup(ser)
@@ -172,7 +180,7 @@ def enter_bootloader(ser):
         pass
 
     time.sleep(1.0)  # device resets; wait for re-enumeration
-    ser = open_port(None, timeout_s=20.0)
+    ser = open_port(port, timeout_s=20.0)  # [FIX 2026-11-15] same unit
     ser.reset_input_buffer()
     ser.write(b"\nHELLO\n")
     hello = expect(ser, "+HELLO AxxPD-BL", timeout_s=5.0)
@@ -223,6 +231,47 @@ def upload(ser, image):
     print("device rebooting into the new firmware")
 
 
+def verify_app(port, expected_ver, timeout_s=40.0):
+    """[FIX 2026-11-15] After +BOOT, wait for the app to re-enumerate on the
+    same port and confirm it with *IDN? (4th field = firmware version)."""
+    time.sleep(1.5)  # bootloader resets ~70 ms after +BOOT; let the old port vanish
+    try:
+        ser = open_port(port, timeout_s=timeout_s)
+    except RuntimeError:
+        raise RuntimeError(
+            f"image flashed and verified, but the device did not reappear on "
+            f"{port} within {timeout_s:.0f} s - replug it and check *IDN?")
+    idn_s = 15.0  # app boot + PD negotiation before the CLI answers
+    deadline = time.monotonic() + idn_s
+    try:
+        while time.monotonic() < deadline:
+            ser.reset_input_buffer()
+            ser.write(b"*IDN?\n")
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 2.0:
+                line = read_line(ser, timeout_s=0.5)
+                if line.startswith("AxxPD,"):
+                    fields = line.split(",")
+                    ver = fields[3].strip() if len(fields) >= 4 else "?"
+                    print(f"  {line}")
+                    if ver != expected_ver:
+                        print(f"WARNING: device reports v{ver}, uploaded image is v{expected_ver}")
+                    else:
+                        print(f"update complete - device running v{ver}")
+                    return
+    except (OSError, serial.SerialException) as e:
+        raise RuntimeError(f"image flashed and verified, but the port failed while "
+                           f"confirming the app ({e}) - replug it and check *IDN?")
+    finally:
+        try:
+            ser.close()
+        except (OSError, serial.SerialException):
+            pass
+    raise RuntimeError(
+        f"image flashed and verified, but the app on {port} did not answer *IDN? "
+        f"within {idn_s:.0f} s - replug it and check manually")
+
+
 def main():
     ap = argparse.ArgumentParser(description="AxxPD USB firmware updater")
     ap.add_argument("image", nargs="?",
@@ -250,16 +299,30 @@ def main():
     ver = image[HDR_OFF + 16:HDR_OFF + 32].split(b"\0")[0].decode(errors="replace")
     print(f"uploading AxxPD v{ver} from {path}")
 
-    ser = open_port(args.port, timeout_s=10.0)
-    print(f"port: {ser.port}")
+    # [FIX 2026-11-15] Pin the unit by COM name for every re-enumeration
+    # (was: --port ignored after the first reset, re-detected by VID:PID).
+    port = args.port
+    if port is None:
+        found = find_ports()
+        if len(found) > 1:
+            raise SystemExit(f"several AxxPD devices found ({', '.join(found)}) - pick one with --port")
+    ser = open_port(port, timeout_s=10.0)
+    port = ser.port
+    print(f"port: {port}")
     try:
-        ser = enter_bootloader(ser)
+        ser = enter_bootloader(ser, port)
         upload(ser, image)
+    except RuntimeError as e:
+        raise SystemExit(f"ERROR: {e}")
     finally:
         try:
             ser.close()
         except (OSError, serial.SerialException):
             pass
+    try:
+        verify_app(port, ver)
+    except RuntimeError as e:
+        raise SystemExit(f"ERROR: {e}")
 
 
 if __name__ == "__main__":
