@@ -287,6 +287,9 @@ static uint32_t last_ina_slow_ms = 0U;
  * function statics they persisted across sessions). */
 static uint32_t swovp_since = 0U;
 static uint32_t vlost_since = 0U;
+static float    s_vlost_nv_prev = 0.0f;   /* last seen contract voltage */
+static uint32_t s_vlost_nv_tick = 0U;     /* tick it last changed */
+#define VOUT_CONTRACT_SETTLE_MS  1000U    /* > tSrcTransition + PPS/AVS/fixed ramp */
 
 /* [FIX 2026-08-01] Fault code for a dead INA228 sensor. Continues the FAULT_*
  * list in main.h (12 = next free value); defined locally because this fix pass
@@ -972,7 +975,7 @@ int main(void)
    * after EPR mode entry, so the boot selector enters EPR while the user is
    * browsing (1 s / 3 s) to LIST them, and the main loop re-tries at boot+3 s
    * so the PDO screen can offer them when the selector was skipped. Once the
-   * user has PICKED a PDO, though, an EPR_Mode(Enter) re-negotiates the
+   * user has PICKED a PDO (button press), though, an EPR_Mode(Enter) re-negotiates the
    * contract (EPR Source_Capabilities -> new EPR_Request) and can replace
    * the chosen SPR contract — and a Soft Reset on a failed first entry drops
    * it to 5 V. So when the selector returned a pick, the main-loop auto-EPR
@@ -980,8 +983,10 @@ int main(void)
    * needs EPR (index >= 8 — only listable once EPR was up) the boot request
    * below drives EPR entry for that PDO. EPR caps can still be reached later
    * by selecting an EPR voltage manually. */
-  if (g_boot_pdo > 0U) {
-      g_epr_boot_phase = 2;
+  if (g_boot_pdo > 0U && BootSelector_UserPicked()) {
+      g_epr_boot_phase = 2;   /* an unattended 10 s auto-select (always the
+                               * first PDO, 5 V) keeps the pre-existing auto-EPR
+                               * so EPR PDOs still get listed */
   }
 
   /* "Restore last V/I" is applied in the main loop (g_boot_restore_vi) AFTER the
@@ -1165,7 +1170,17 @@ int main(void)
           HAL_StatusTypeDef ina_st = INA228_ReadFast(&g_ina, &g_ina_reading);
           if (ina_st == HAL_OK && (now - last_ina_slow_ms) >= INA228_SLOW_PERIOD_MS) {
               last_ina_slow_ms = now;
-              ina_st = INA228_ReadSlow(&g_ina, &g_ina_reading);
+              /* A failed slow read only leaves energy/charge/temp one period
+               * stale; V/I validity (and the bus-recovery / dead-sensor
+               * accounting) is decided by the fast read alone. */
+              (void)INA228_ReadSlow(&g_ina, &g_ina_reading);
+          }
+          /* Contract-change tracker for the VOUT_LOST watchdog below: remote
+           * (CLI/SCPI/dashboard) PPS/AVS/fixed steps open no fault-suppression
+           * window, and the RDO flips on Accept BEFORE the source ramps. */
+          {
+              float nv_now = axxpd_get_negotiated_v();
+              if (nv_now != s_vlost_nv_prev) { s_vlost_nv_prev = nv_now; s_vlost_nv_tick = now; }
           }
           if (ina_st == HAL_OK) {
               g_ina_valid = 1;
@@ -1308,7 +1323,12 @@ int main(void)
                   uint8_t dead_open = (g_ina_reading.voltage_v < (nv * 0.25f)) &&
                                       (g_ina_reading.current_a < VOUT_OPEN_A);
                   uint8_t collapsed = (g_ina_reading.voltage_v < (nv * 0.40f));
-                  if (ocp_retry_count == 0U && !ocp_retry_pending && nv > 4.0f &&
+                  /* [FIX 2026-11-15] arm only on a contract that has been stable
+                   * >= VOUT_CONTRACT_SETTLE_MS: a remote step (no suppression
+                   * window) reads "new contract, old VOUT" until the source has
+                   * ramped — that is not a dead rail. */
+                  uint8_t settled = ((uint32_t)(now - s_vlost_nv_tick) >= VOUT_CONTRACT_SETTLE_MS);
+                  if (ocp_retry_count == 0U && !ocp_retry_pending && nv > 4.0f && settled &&
                       (variable ? dead_open : collapsed)) {
                       uint32_t dwell = dead_open ? VOUT_COLLAPSE_FAST_MS : VOUT_COLLAPSE_MS;
                       if (vlost_since == 0U) vlost_since = now ? now : 1U;

@@ -411,9 +411,16 @@ static void draw_connecting(uint8_t dots)
 static uint8_t  s_src_epr_capable = 0U;
 static uint32_t s_selected_pdo = 0U;
 
+static uint8_t  s_user_picked = 0U;   /* 1 = confirmed by a button press */
+
 uint32_t BootSelector_GetSelectedPdo(void)
 {
     return s_selected_pdo;
+}
+
+uint8_t BootSelector_UserPicked(void)
+{
+    return s_user_picked;
 }
 
 /* -------------------------------------------------------------------------
@@ -672,6 +679,7 @@ int BootSelector_Run(void)
             case BTN_PWR_SHORT: {
                 /* Confirm selection — show voltage, store PDO, return */
                 s_selected_pdo = pdos[cursor];
+                s_user_picked  = 1U;
                 {
                     uint32_t p = pdos[cursor], t = (p>>30)&3, mv = 0;
                     if (t == 0U) mv = ((p>>10)&0x3FF)*50;
