@@ -63,9 +63,12 @@ void Buzzer_Init(TIM_HandleTypeDef *htim)
     pa15_to_low();
 }
 
-void Buzzer_Beep(uint16_t freq_hz, uint16_t duration_ms)
+/* Start a timer-driven tone: TIM8 PWM at freq_hz for duration_ms, stopped by
+ * hardware (RCR + one-pulse mode). Shared by every beep incl. the fault tone
+ * so all of them load the shadow registers the same way. */
+static void buzzer_play(uint16_t freq_hz, uint16_t duration_ms)
 {
-    if (!Settings_GetBuzzerEnabled() || s_htim == NULL || freq_hz == 0U)
+    if (s_htim == NULL || freq_hz == 0U)
         return;
 
     pa15_to_pwm();
@@ -91,11 +94,19 @@ void Buzzer_Beep(uint16_t freq_hz, uint16_t duration_ms)
     /* One-pulse mode: timer stops automatically after RCR+1 overflows */
     s_htim->Instance->CR1 |= TIM_CR1_OPM;
 
-    /* Force update to load RCR and ARR shadow registers immediately */
+    /* Force update to load RCR and ARR shadow registers immediately.
+     * Without it the repetition counter keeps its previous (stale) value. */
     s_htim->Instance->EGR = TIM_EGR_UG;
     __HAL_TIM_SET_COUNTER(s_htim, 0U);
 
     HAL_TIM_PWM_Start(s_htim, TIM_CHANNEL_1);
+}
+
+void Buzzer_Beep(uint16_t freq_hz, uint16_t duration_ms)
+{
+    if (!Settings_GetBuzzerEnabled())
+        return;
+    buzzer_play(freq_hz, duration_ms);
 }
 
 void Buzzer_Update(void)
@@ -118,27 +129,12 @@ void Buzzer_Off(void)
  * 60-120 ms ON/OFF beeps, so Click is 20 ms with Confirm above it. */
 void Buzzer_Click(void)    { Buzzer_Beep(BUZZER_BASE_HZ, 20);  }
 void Buzzer_Confirm(void)  { Buzzer_Beep(BUZZER_BASE_HZ, 35);  }
-void Buzzer_Fault(void)    {
-    /* Always play fault tone regardless of buzzer setting — safety critical */
-    if (s_htim == NULL) return;
-    pa15_to_pwm();
-    HAL_TIM_PWM_Stop(s_htim, TIM_CHANNEL_1);
-    s_htim->Instance->CR1 &= ~TIM_CR1_OPM;
-    /* 2 kHz tone for 320 ms. Derive from the 1 MHz timer clock (TIM8 has a
-     * /128 prescaler). The old code divided SystemCoreClock (128 MHz), which
-     * overflowed the 16-bit ARR and produced an inaudible ~16 Hz "tone" — that
-     * was why fault/rejection beeps couldn't be heard. */
-    uint32_t fault_hz = 2000U;
-    uint32_t arr = (BUZZER_TIM_CLOCK_HZ / fault_hz) - 1U;
-    __HAL_TIM_SET_AUTORELOAD(s_htim, arr);
-    __HAL_TIM_SET_COMPARE(s_htim, TIM_CHANNEL_1, arr / 2U);
-    uint32_t rep = (fault_hz * 320U) / 1000U;
-    if (rep == 0U) rep = 1U;
-    s_htim->Instance->RCR = (uint16_t)(rep - 1U);
-    s_htim->Instance->CR1 |= TIM_CR1_OPM;
-    __HAL_TIM_SET_COUNTER(s_htim, 0);
-    HAL_TIM_PWM_Start(s_htim, TIM_CHANNEL_1);
-}
+/* Fault tone: 2 kHz for 320 ms, always played regardless of the buzzer
+ * setting (safety critical). [FIX 2026-11-15] I14: now shares buzzer_play(),
+ * which issues EGR=UG — the old copy wrote RCR without loading it, so the
+ * repetition counter kept the previous beep's count and the "320 ms" fault
+ * tone lasted ~10 ms. */
+void Buzzer_Fault(void)    { buzzer_play(2000U, 320U); }
 void Buzzer_Enable(void)   { Buzzer_Beep(1200U, 60);  }  /* high chirp for ON */
 void Buzzer_Disable(void)  { Buzzer_Beep(BUZZER_BASE_HZ, 120); }
 void Buzzer_Warn(void)     { Buzzer_Beep(BUZZER_BASE_HZ, 20);  }

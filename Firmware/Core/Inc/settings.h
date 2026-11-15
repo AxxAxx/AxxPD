@@ -10,6 +10,7 @@
 
 /* ---- Magic byte ---- */
 #define SETTINGS_MAGIC 0xAD  /* magic byte to distinguish valid settings from erased flash */
+#define SETTINGS_LAYOUT_VER 1U  /* bump on any Settings_t layout change (and migrate) */
 
 /* ---- Preset slots ---- */
 #define PRESET_SLOTS 5
@@ -37,7 +38,8 @@ typedef struct {
     /* Runtime (not in settings menu, but persisted) */
     uint32_t last_voltage_mv;
     uint32_t last_current_ma;
-    uint8_t  last_used_pdo;      /* 1-based */
+    uint8_t  last_used_pdo;      /* RESERVED (unused since 2026-11-15: never had a
+                                  * setter; kept so the stored layout is unchanged) */
     uint8_t  preset_count;
     uint8_t  power_on_boot;      /* was _pad2[0]: 1=arm output at boot, 0=NO default.
                                   * Reuses a pad byte so struct size/CRC are unchanged
@@ -48,7 +50,10 @@ typedef struct {
     uint16_t ovp_mv;             /* Over-voltage limit in mV, default 55000 */
     uint16_t opp_100mw;          /* Over-power limit in units of 100mW, default 1400 (=140W) */
     uint8_t  ocp_retry;          /* OCP retry policy: 0=latch, 1=retry-once, 2=retry-3x */
-    uint8_t  _pad3;              /* alignment padding */
+    uint8_t  layout_ver;         /* was _pad3 (always 0 in older images). [FIX 2026-11-15]
+                                  * Settings layout version: 0 = legacy (same layout),
+                                  * SETTINGS_LAYOUT_VER = current. Loader accepts both;
+                                  * a NEWER version (downgrade) loads defaults. */
     /* Timer auto-shutoff */
     uint16_t timer_seconds;      /* Auto-shutoff timer in seconds, 0=disabled */
     /* Ah/Wh limits */
@@ -155,7 +160,6 @@ uint8_t  Settings_GetBool(uint8_t fi);
 uint32_t Settings_GetLastVoltage(void);
 uint32_t Settings_GetLastCurrent(void);
 void     Settings_SaveLastSettings(uint32_t mv, uint32_t ma);
-uint8_t  Settings_GetLastUsedPdo(void);
 
 /* Preset accessors */
 Preset_t* Settings_GetPreset(uint8_t index);

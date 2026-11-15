@@ -248,6 +248,16 @@ uint8_t UI_FaultActive(void)
     return (uint8_t)(g_hw_fault && (g_fault_seq != s_fault_acked_seq));
 }
 
+/* [FIX 2026-11-15] Public flash-message hook (e.g. main.c boot-PDO request
+ * failure). Same rendering/expiry as the internal flash messages. */
+void UI_FlashMessage(const char *msg, uint32_t life_ms)
+{
+    flash_msg       = msg;
+    flash_msg_tick  = HAL_GetTick();
+    flash_msg_life  = life_ms;
+    flash_msg_color = COL_YELLOW;
+}
+
 /* Incremental redraw tracking — 0xFF sentinel means "force full redraw".
  * Each list screen compares prev vs. current cursor/scroll to skip
  * unchanged rows, avoiding expensive full-screen repaints at 30Hz. */
@@ -257,7 +267,8 @@ static uint8_t s_pre_prev_cursor = 0xFF, s_pre_prev_scroll = 0xFF;
 /* Edit mode — entered with SEL press, auto-cancels after 5s idle.
  * While active, INC/DEC adjust values instead of switching screens. */
 static uint8_t     edit_mode = 0;
-static uint8_t     ui_locked = 0;         /* 1 = UI locked, only PWR works */
+static uint8_t     ui_locked = 0;         /* 1 = UI locked: only SEL_LONG (unlock) and
+                                           * PWR-to-OFF work (main.c handles PWR) */
 
 /* Dashboard voltage/current adjust (sub-state of edit mode on DSH).
  * SEL cycles: V coarse (1V steps) -> V fine (0.1V, PPS only) -> I (0.1A).
@@ -1015,6 +1026,11 @@ static uint8_t  st_count     = 0;
 static uint8_t  st_step      = 0;
 static uint8_t  st_done      = 0;
 static uint8_t  st_running   = 0;
+/* [FIX 2026-11-15] I7: the self-test energizes the output and steps it up to
+ * the charger's max — require a second SELECT on a warning screen first, and
+ * report why a run was aborted (fault / enable refused). */
+static uint8_t     st_confirm   = 0;      /* 1 = waiting for the confirming SELECT */
+static const char *st_abort_msg = NULL;   /* non-NULL = run aborted, shown in header */
 static uint32_t st_step_tick = 0;
 
 /* Forward declaration for tool draw functions */
@@ -1111,9 +1127,11 @@ static void Tool_DrawChargerInfo(void)
     /* Clamp scroll — list area starts below the pinned header */
     uint8_t row_h = 18U;
     uint8_t visible = (uint8_t)((NAVBAR_Y - STATUSBAR_H - 20U) / row_h);
+    /* [FIX 2026-11-15] M10: clamp to 0 when everything fits — INC used to
+     * scroll a short (<= visible) list off the top of the screen. */
+    int8_t max_scroll = (nlines > visible) ? (int8_t)(nlines - visible) : 0;
     if (tool_scroll < 0) tool_scroll = 0;
-    if (nlines > visible && tool_scroll > (int8_t)(nlines - visible))
-        tool_scroll = (int8_t)(nlines - visible);
+    if (tool_scroll > max_scroll) tool_scroll = max_scroll;
 
     /* Draw visible lines */
     for (uint8_t r = 0; r < visible; r++) {
@@ -1165,6 +1183,33 @@ static void Tool_DrawSelftest(void)
 
     static uint8_t st_cleared;
 
+    /* [FIX 2026-11-15] I7: warning + confirm screen before anything runs */
+    if (st_confirm) {
+        uint32_t raw[14], max_mv = 0U;
+        uint8_t n = axxpd_get_src_pdos(raw, 14);
+        for (uint8_t i = 0; i < n; i++) {
+            uint32_t pdo = raw[i], mv = 0U;
+            if (!UI_PdoUsable(pdo)) continue;
+            uint32_t type = (pdo >> 30U) & 0x3U, sub = (pdo >> 28U) & 0x3U;
+            if (type == 0U)                  mv = ((pdo >> 10U) & 0x3FFU) * 50U;
+            else if (type == 3U && sub == 0U) mv = ((pdo >> 17U) & 0xFFU) * 100U;
+            else if (type == 3U && sub == 1U) mv = ((pdo >> 17U) & 0x1FFU) * 100U;
+            if (mv > max_mv) max_mv = mv;
+        }
+        char l2[40];
+        snprintf(l2, sizeof(l2), "and steps it up to %lu.%luV.",
+                 (unsigned long)(max_mv / 1000U), (unsigned long)((max_mv % 1000U) / 100U));
+        LCD_Fill(0, STATUSBAR_H, SCREEN_W - 1, NAVBAR_Y - 1, ST_BG);
+        LCD_PutStr(4, STATUSBAR_H + 2,  "=== Self-Test ===", FONT_SM, COL_YELLOW, ST_BG);
+        LCD_PutStr(4, STATUSBAR_H + 24, "Turns the OUTPUT ON", FONT_SM, ST_COL_FAIL, ST_BG);
+        LCD_PutStr(4, STATUSBAR_H + 42, l2, FONT_SM, ST_COL_FAIL, ST_BG);
+        LCD_PutStr(4, STATUSBAR_H + 60, "Disconnect the load!", FONT_SM, COL_WHITE, ST_BG);
+        LCD_PutStr(4, STATUSBAR_H + 84, "SELECT = start", FONT_SM, COL_WHITE, ST_BG);
+        LCD_PutStr(4, STATUSBAR_H + 102, "SEL_LONG = cancel", FONT_SM, COL_WHITE, ST_BG);
+        st_cleared = 0;
+        return;
+    }
+
     /* Clear once on first draw */
     if (!st_cleared) {
         LCD_Fill(0, STATUSBAR_H, SCREEN_W - 1, NAVBAR_Y - 1, ST_BG);
@@ -1173,7 +1218,9 @@ static void Tool_DrawSelftest(void)
 
     /* Header line — shows live progress or final summary */
     char hdr[40];
-    if (st_done) {
+    if (st_done && st_abort_msg != NULL) {
+        LCD_PutStr(4, STATUSBAR_H + 2, (char *)st_abort_msg, FONT_SM, ST_COL_FAIL, ST_BG);
+    } else if (st_done) {
         uint8_t pass_cnt = 0, fail_cnt = 0;
         for (uint8_t i = 0; i < st_count; i++) {
             if (st_results[i].pass == 1) pass_cnt++;
@@ -1499,6 +1546,7 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
         s_pdo_prev_cursor = 0xFF; s_pdo_prev_scroll = 0xFF; s_pdo_prev_count = 0xFF;
         s_pre_prev_cursor = 0xFF; s_pre_prev_scroll = 0xFF;
         s_set_prev_group = 0xFF;
+        tool_drawn = 0;   /* [FIX 2026-11-15] M10: the clear above wiped any tool overlay */
         /* Start the PDO cursor on the active contract (e.g. the PDO picked
          * at the boot selector) instead of always on row 0. */
         if (current_screen == UI_SCREEN_PDOS) {
@@ -1587,6 +1635,7 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
             LCD_Fill(0, STATUSBAR_H, SCREEN_W - 1, NAVBAR_Y - 1, COL_BG);
             prev_screen = UI_SCREEN_COUNT;  /* triggers screen-transition logic */
             fault_overlay_active = 0;
+            tool_drawn = 0;   /* [FIX 2026-11-15] M10: repaint an active tool overlay */
         }
 
         /* Tool overlay — replaces content area when a tool is active */
@@ -1686,6 +1735,18 @@ void UI_HandleButton(ButtonEvent_t event)
             if (tool_scroll > 0) tool_scroll--;
             tool_drawn = 0;
             return;
+        case BTN_SEL_PRESS:
+            /* [FIX 2026-11-15] I7: confirming SELECT starts the self-test */
+            if (tool_active == TOOL_SELFTEST && st_confirm) {
+                st_confirm = 0;
+                st_running = 1;
+                st_done    = 0;
+                st_step    = 0;
+                st_count   = 0;
+                tool_drawn = 0;
+                LCD_Fill(0, STATUSBAR_H, SCREEN_W - 1, NAVBAR_Y - 1, COL_BG);
+            }
+            return;
         case BTN_SEL_LONG:
             /* Exit tool: restore settings screen */
             if (tool_active == TOOL_SELFTEST && st_running) {
@@ -1700,6 +1761,7 @@ void UI_HandleButton(ButtonEvent_t event)
             tool_scroll = 0;
             tool_drawn  = 0;
             st_running    = 0;
+            st_confirm    = 0;
             /* Force full settings redraw */
             s_set_prev_group = 0xFF;
             LCD_Fill(0, STATUSBAR_H, SCREEN_W - 1, NAVBAR_Y - 1, COL_BG);
@@ -1825,6 +1887,7 @@ void UI_HandleButton(ButtonEvent_t event)
                             uint32_t sel_ma = (tt == 0U) ? (((tp >> 0) & 0x3FFU) * 10U) : 0U;
                             Settings_SaveLastSettings(mv, sel_ma);
                         }
+                        Boot_PdoRequestCancel();  /* [FIX 2026-11-15] user pick beats the boot-PDO retry */
                         axxpd_request_pdo_position(pos);
                     }
                 }
@@ -1991,7 +2054,9 @@ void UI_HandleButton(ButtonEvent_t event)
                             tool_scroll   = 0;
                             tool_drawn    = 0;
                             st_done       = 0;
-                            st_running    = 1;
+                            st_running    = 0;   /* [FIX 2026-11-15] I7: armed by */
+                            st_confirm    = 1;   /* a confirming SELECT first     */
+                            st_abort_msg  = NULL;
                             st_step       = 0;
                             st_count      = 0;
                         } else if (mi == MI_VERSION) {
@@ -2259,8 +2324,23 @@ static void UI_SelftestTick(INA228_Reading_t *reading)
             return;
         }
 
-        /* Enable output so INA228 can measure actual VBUS */
-        Output_Enable();
+        /* Enable output so INA228 can measure actual VBUS.
+         * [FIX 2026-11-15] I7: guarded enable — the bare Output_Enable()
+         * silently cleared a latched fault and skipped the thermal/cooldown
+         * guards. A refusal aborts the run with the reason. */
+        {
+            uint8_t r = Output_Enable_Guarded();
+            if (r != 0U) {
+                st_abort_msg = (r == 1U) ? "Aborted: output cooldown"
+                             : (r == 2U) ? "Aborted: too hot"
+                             :             "Aborted: fault latched";
+                st_step    = 0;
+                st_done    = 1;
+                st_running = 0;
+                tool_drawn = 0;
+                return;
+            }
+        }
 
         /* Keep the bleed resistor (10k, ~40-80mW) on for the whole run.
          * The INA228 measures the OUTPUT side of the LTC4368, which blocks
@@ -2275,6 +2355,19 @@ static void UI_SelftestTick(INA228_Reading_t *reading)
         /* Request first voltage */
         axxpd_request_voltage(st_results[0].req_mv, 0);
         st_step_tick = HAL_GetTick();
+        tool_drawn = 0;
+        return;
+    }
+
+    /* [FIX 2026-11-15] I7: abort on ANY latched fault — the old loop kept
+     * stepping (and re-requesting higher voltages) after a fault. */
+    if (g_hw_fault) {
+        if (st_step < st_count) st_results[st_step++].pass = 2U;
+        Output_Disable();
+        axxpd_request_voltage(5000, 0);
+        st_abort_msg = "Aborted: fault";
+        st_done    = 1;
+        st_running = 0;
         tool_drawn = 0;
         return;
     }

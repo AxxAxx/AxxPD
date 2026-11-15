@@ -50,7 +50,10 @@ void INA228_SetIdleCallback(void (*cb)(void)) { ina228_idle_cb = cb; }
  *     VBUSCT [11:9]  = 000  = 50 us   (fast bus voltage)
  *     VSHCT  [8:6]   = 000  = 50 us   (fast shunt for OCP)
  *     VTCT   [5:3]   = 000  = 50 us   (die temperature)
- *     AVG    [2:0]   = 010  = 4x averaging
+ *     AVG    [2:0]   = 010  = 16x averaging  ([FIX 2026-11-15] comment was
+ *                             "4x"; AVG code 010 = 16 samples per the INA228
+ *                             datasheet — config unchanged. One full
+ *                             bus+shunt+temp cycle = 3 x 50 us x 16 ~ 2.4 ms.)
  * ---------------------------------------------------------------------- */
 #define INA228_ADC_CONFIG_DEFAULT  0xF002U
 
@@ -152,6 +155,9 @@ HAL_StatusTypeDef INA228_Init(INA228_t *dev, I2C_HandleTypeDef *hi2c,
 
     /* current_lsb = max_current / 2^19 */
     dev->current_lsb = max_current_a / 524288.0f;  /* 2^19 = 524288 */
+    /* [FIX 2026-11-15] target SHUNT_CAL known even if the init below fails,
+     * so INA228_RestoreConfig() can complete the configuration later. */
+    dev->shunt_cal = (uint16_t)(13107.2e6f * dev->current_lsb * dev->shunt_ohms + 0.5f);
 
     /* Verify manufacturer ID */
     ret = ina228_read16(dev, INA228_REG_MFG_ID, &mfg_id);
@@ -176,7 +182,7 @@ HAL_StatusTypeDef INA228_Init(INA228_t *dev, I2C_HandleTypeDef *hi2c,
      * Resolution: LSB = 5uV -> 0.74mA per count. */
 
     /* Configure ADC: continuous bus+shunt+temp, all 50us conversion,
-     * 4x averaging. Total cycle ~200us for fast OCP detection.
+     * 16x averaging (AVG=010). Total cycle ~2.4 ms.
      * Small delays between writes: the STM32G4 I2C peripheral can
      * issue back-to-back transactions faster than the INA228 releases
      * the bus, causing subsequent operations to fail silently. */
@@ -192,6 +198,7 @@ HAL_StatusTypeDef INA228_Init(INA228_t *dev, I2C_HandleTypeDef *hi2c,
      */
     float shunt_cal_f = 13107.2e6f * dev->current_lsb * dev->shunt_ohms;
     uint16_t shunt_cal = (uint16_t)(shunt_cal_f + 0.5f);  /* round to nearest */
+    dev->shunt_cal = shunt_cal;   /* [FIX 2026-11-15] remembered for CheckConfig */
 
     ret = ina228_write16(dev, INA228_REG_SHUNT_CAL, shunt_cal);
     if (ret != HAL_OK) {
@@ -278,7 +285,7 @@ HAL_StatusTypeDef INA228_ReadCurrent(INA228_t *dev, float *current_a)
 /* -------------------------------------------------------------------------
  * Moving-average filter for V and I (8-sample window = 0.8s at 100ms poll)
  *
- * The INA228's 4x hardware averaging already reduces ADC noise, but the
+ * The INA228's 16x hardware averaging already reduces ADC noise, but the
  * remaining jitter (a few LSBs) is still visible as flicker on a 3-digit
  * display.  This software filter smooths the output to produce stable,
  * readable values for the UI without adding significant latency.
@@ -316,12 +323,17 @@ static float mavg_feed(mavg_t *f, float sample)
     return f->sum / (float)f->filled;  /* mean of valid samples */
 }
 
+static void ina228_bus_heal(INA228_t *dev);
+
 HAL_StatusTypeDef INA228_ReadAll(INA228_t *dev, INA228_Reading_t *reading)
 {
-    HAL_StatusTypeDef ret;
-    uint32_t raw24;
-    uint64_t raw40;
+    HAL_StatusTypeDef ret = INA228_ReadFast(dev, reading);
+    if (ret != HAL_OK) { return ret; }
+    return INA228_ReadSlow(dev, reading);
+}
 
+static void ina228_bus_heal(INA228_t *dev)
+{
     /* Recover from a sticky HAL error left by a prior failed transaction.
      * Clearing only ErrorCode is not enough: a transaction aborted mid-flight
      * can leave the handle BUSY/locked, after which every HAL_I2C_Mem_Read
@@ -333,6 +345,16 @@ HAL_StatusTypeDef INA228_ReadAll(INA228_t *dev, INA228_Reading_t *reading)
         HAL_I2C_DeInit(dev->hi2c);
         HAL_I2C_Init(dev->hi2c);
     }
+}
+
+/* [FIX 2026-11-15] Fast half of the read: VBUS + CURRENT (+ derived power).
+ * Called every main-loop sample period; protection uses these values. */
+HAL_StatusTypeDef INA228_ReadFast(INA228_t *dev, INA228_Reading_t *reading)
+{
+    HAL_StatusTypeDef ret;
+    uint32_t raw24;
+
+    ina228_bus_heal(dev);
 
     /* --- Bus Voltage (reg 0x05, 24-bit read) --------------------------------
      * Register layout: [23:4] = 20-bit unsigned VBUS, [3:0] = reserved.
@@ -371,6 +393,18 @@ HAL_StatusTypeDef INA228_ReadAll(INA228_t *dev, INA228_Reading_t *reading)
      *   3. The HW register uses a different LSB scale that would need its
      *      own conversion and wouldn't benefit from our moving-average. */
     reading->power_w = reading->voltage_v * reading->current_a;
+
+    return HAL_OK;
+}
+
+/* [FIX 2026-11-15] Slow half of the read: ENERGY, CHARGE, DIETEMP (~10 Hz is
+ * plenty for the accumulators, the Ah/Wh limits and the display). */
+HAL_StatusTypeDef INA228_ReadSlow(INA228_t *dev, INA228_Reading_t *reading)
+{
+    HAL_StatusTypeDef ret;
+    uint64_t raw40;
+
+    ina228_bus_heal(dev);
 
     /* --- Energy (reg 0x09, 40-bit read) ------------------------------------
      * Register: 40-bit unsigned accumulator.
@@ -449,6 +483,11 @@ HAL_StatusTypeDef INA228_SetAlertOverCurrent(INA228_t *dev, float amps)
     float vshunt_uv = amps * dev->shunt_ohms * 1e6f;  /* convert to uV */
     int16_t sovl = (int16_t)(vshunt_uv / 5.0f + 0.5f);
 
+    /* [FIX 2026-11-15] Remember the commanded limit BEFORE writing, so a write
+     * that fails here is completed by INA228_RestoreConfig() later. */
+    dev->sovl = (uint16_t)sovl;
+    dev->sovl_set = 1U;
+
     ret = ina228_write16(dev, INA228_REG_SOVL, (uint16_t)sovl);
     if (ret != HAL_OK) {
         return ret;
@@ -480,4 +519,62 @@ HAL_StatusTypeDef INA228_ClearAlertLatch(INA228_t *dev)
 {
     uint16_t dummy;
     return ina228_read16(dev, INA228_REG_DIAG_ALRT, &dummy);
+}
+
+/* =========================================================================
+ * [FIX 2026-11-15] Configuration read-back / restore (I5)
+ * ====================================================================== */
+
+/**
+ * @brief  Verify the chip still holds the configuration this driver wrote.
+ * @retval HAL_OK match, HAL_ERROR mismatch (chip reset / corrupted),
+ *         HAL_BUSY a read failed (state unknown — leave it to the read path).
+ */
+HAL_StatusTypeDef INA228_CheckConfig(INA228_t *dev)
+{
+    uint16_t v;
+    if (dev->hi2c == NULL) return HAL_BUSY;
+    ina228_bus_heal(dev);
+    if (ina228_read16(dev, INA228_REG_SHUNT_CAL, &v) != HAL_OK) return HAL_BUSY;
+    if ((v & 0x7FFFU) != (dev->shunt_cal & 0x7FFFU)) return HAL_ERROR;
+    if (ina228_read16(dev, INA228_REG_ADC_CONFIG, &v) != HAL_OK) return HAL_BUSY;
+    if (v != INA228_ADC_CONFIG_DEFAULT) return HAL_ERROR;
+    if (dev->sovl_set) {
+        if (ina228_read16(dev, INA228_REG_SOVL, &v) != HAL_OK) return HAL_BUSY;
+        if (v != dev->sovl) return HAL_ERROR;
+        /* DIAG_ALRT (ALATCH) is deliberately NOT read back: reading it clears
+         * the latched alert flags / ALERT pin as a side effect, and a chip
+         * reset that dropped ALATCH also resets SHUNT_CAL/SOVL, which are
+         * checked above. */
+    }
+    return HAL_OK;
+}
+
+/**
+ * @brief  Re-write ADC_CONFIG, SHUNT_CAL and (if armed) SOVL + ALATCH.
+ *         No soft reset — the energy/charge accumulators are kept.
+ */
+HAL_StatusTypeDef INA228_RestoreConfig(INA228_t *dev)
+{
+    HAL_StatusTypeDef ret;
+    uint16_t mfg_id;
+    if (dev->hi2c == NULL) return HAL_ERROR;
+    ina228_bus_heal(dev);
+    ret = ina228_read16(dev, INA228_REG_MFG_ID, &mfg_id);
+    if (ret != HAL_OK) return ret;
+    if (mfg_id != INA228_MFG_ID_TI) return HAL_ERROR;
+    ret = ina228_write16(dev, INA228_REG_ADC_CONFIG, INA228_ADC_CONFIG_DEFAULT);
+    if (ret != HAL_OK) return ret;
+    ret = ina228_write16(dev, INA228_REG_SHUNT_CAL, dev->shunt_cal);
+    if (ret != HAL_OK) return ret;
+    if (dev->sovl_set) {
+        uint16_t diag;
+        ret = ina228_write16(dev, INA228_REG_SOVL, dev->sovl);
+        if (ret != HAL_OK) return ret;
+        ret = ina228_read16(dev, INA228_REG_DIAG_ALRT, &diag);
+        if (ret != HAL_OK) return ret;
+        diag |= INA228_DIAG_SHUNT_OVF | INA228_DIAG_ALATCH;
+        ret = ina228_write16(dev, INA228_REG_DIAG_ALRT, diag);
+    }
+    return ret;
 }

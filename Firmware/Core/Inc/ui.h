@@ -27,6 +27,9 @@ UIScreen_t UI_GetScreen(void);
 void UI_SetLocked(uint8_t locked);
 uint8_t UI_IsLocked(void);
 void UI_ToolTick(INA228_Reading_t *reading);  /* Call from main loop every iteration for tool state machines */
+/* [FIX 2026-11-15] Show a transient yellow message at the bottom of the content
+ * area for life_ms. msg must stay valid (static storage) while shown. */
+void UI_FlashMessage(const char *msg, uint32_t life_ms);
 uint8_t UI_FaultActive(void);  /* 1 while an unacknowledged hardware fault owns the screen (red overlay) */
 
 #endif /* __UI_H */

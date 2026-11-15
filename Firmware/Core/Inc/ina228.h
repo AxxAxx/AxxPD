@@ -31,6 +31,10 @@ typedef struct {
     I2C_HandleTypeDef *hi2c;
     float current_lsb;
     float shunt_ohms;
+    /* [FIX 2026-11-15] last commanded config, for read-back verify/restore */
+    uint16_t shunt_cal;      /* SHUNT_CAL written by INA228_Init           */
+    uint16_t sovl;           /* SOVL from the last SetAlertOverCurrent     */
+    uint8_t  sovl_set;       /* 1 once an OCP alert limit was commanded    */
 } INA228_t;
 
 typedef struct {
@@ -48,6 +52,17 @@ void INA228_SetIdleCallback(void (*cb)(void));
 
 HAL_StatusTypeDef INA228_Init(INA228_t *dev, I2C_HandleTypeDef *hi2c, float shunt_ohms, float max_current_a);
 HAL_StatusTypeDef INA228_ReadAll(INA228_t *dev, INA228_Reading_t *reading);
+/* [FIX 2026-11-15] Split read: Fast = V + I (+ derived power), Slow = energy,
+ * charge, die temperature. ReadAll == Fast then Slow. */
+HAL_StatusTypeDef INA228_ReadFast(INA228_t *dev, INA228_Reading_t *reading);
+HAL_StatusTypeDef INA228_ReadSlow(INA228_t *dev, INA228_Reading_t *reading);
+/* [FIX 2026-11-15] Config health: CheckConfig reads back SHUNT_CAL, ADC_CONFIG
+ * and (once armed) SOVL + the ALATCH bit. HAL_OK = matches, HAL_ERROR =
+ * mismatch, HAL_BUSY = could not read (I2C failure; state unknown).
+ * RestoreConfig re-writes ADC_CONFIG, SHUNT_CAL and the armed OCP limit
+ * WITHOUT a soft reset (energy/charge accumulators are preserved). */
+HAL_StatusTypeDef INA228_CheckConfig(INA228_t *dev);
+HAL_StatusTypeDef INA228_RestoreConfig(INA228_t *dev);
 HAL_StatusTypeDef INA228_ReadVoltage(INA228_t *dev, float *voltage_v);
 HAL_StatusTypeDef INA228_ReadCurrent(INA228_t *dev, float *current_a);
 HAL_StatusTypeDef INA228_ResetEnergy(INA228_t *dev);
