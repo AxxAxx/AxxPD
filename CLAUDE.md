@@ -16,8 +16,9 @@ to `reboot` first.
 Two Fable audits (full firmware + "freeze after PDO select") → ~30 fixes, implemented by three
 parallel agents (bootloader / PD+CLI / core), merged, then reviewed by two independent reviewers
 (no criticals; all Important items fixed). App flashed + self-test 44/47 (same as the pre-change
-baseline on this SPR-only charger — see below). **Bootloader changes are built but NOT flashed**
-(need SWD; the USB updater only replaces the app).
+baseline on this SPR-only charger — see below). Bootloader flashed via SWD 2026-11-21
+(the USB updater only replaces the app); idle exit verified: mailbox armed over SWD, no host →
+back in the app after ~30 s (VTOR 0 → 0x08006000). The OLD bootloader parked >50 s in the same test.
 - **Freeze suspects fixed:** bootloader no longer parks forever after a mailbox entry (30 s idle
   exit if no erase started; `bl_flash_dirty`); EPR fast-retry no longer forces a 5 V target
   (single `cli_request_epr_entry()`, capped escalation, `Output_Disable` before
