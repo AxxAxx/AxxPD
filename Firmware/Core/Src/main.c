@@ -378,9 +378,11 @@ static void I2C3_BusRecover(void);
 static void ocp_handle_trip(uint8_t fault_source);  /* rev 1.4: called from EXTI + main loop */
 static void comp_ovp_arm(void);                     /* COMP1 OVP confirm-before-latch */
 static void tpd_flt_arm(void);                      /* TPD4S480 FLT confirm-before-latch */
+static void ina_alert_arm(void);                    /* INA228 ALERT confirm-before-trip */
 static volatile uint32_t g_comp_ovp_pending_tick;   /* tentative defs — see confirm-before-latch */
 static volatile uint32_t g_tpd_flt_pending_tick;
-static void OVP_RefreshHw(void);                    /* COMP1/DAC1 ESD self-heal */
+static volatile uint32_t g_ina_alert_pending_tick;
+static void OVP_RefreshHw(void);                   /* COMP1/DAC1 ESD self-heal */
 void OVP_SaveCompConfig(void);
 
 /* (rev 1.4 latch mode) Release the INA310's latched CMPOUT / gate clamp by
@@ -850,6 +852,30 @@ int main(void)
   }
   Diag_SetStage(DIAG_STAGE_PD_DONE);
   IWDG->KR = 0xAAAAU;
+
+  /* [FIX 2026-11-21] fwup requested while in EPR mode (cli.cpp do_fwup):
+   * still at 16 MHz with no USB/LCD/selector, so the host sees no app port.
+   * The source hard-resets the lost EPR session (PC data port keeps the board
+   * powered via D5); wait for a plain 5 V SPR contract that holds for 1 s, then
+   * enter the bootloader. EPR auto-entry stays disabled (axxpd_init). If that
+   * never happens within 15 s, fall through to a normal boot. */
+  if (FWUP_BKP_REG == FWUP_BKP_MAGIC) {
+      FWUP_BKP_REG = 0U;   /* one-shot */
+      uint32_t t0 = HAL_GetTick(), ok_since = 0U;
+      while ((HAL_GetTick() - t0) < 15000U) {
+          IWDG->KR = 0xAAAAU;
+          axxpd_run();
+          uint32_t now = HAL_GetTick();
+          if (axxpd_get_active_pdo_index() == 0U || axxpd_is_epr_active() ||
+              axxpd_get_negotiated_v() > 5.5f) {
+              ok_since = 0U;
+          } else if (ok_since == 0U) {
+              ok_since = now ? now : 1U;
+          } else if ((now - ok_since) >= 1000U) {
+              cli_enter_bootloader();   /* does not return */
+          }
+      }
+  }
 
   /* === PHASE 2: Switch to 128MHz (APB1=16MHz keeps UCPD timing correct) === */
   SystemClock_Config();
@@ -1755,7 +1781,12 @@ int main(void)
       {
           static uint32_t s_alert_clr_t  = 0U;   /* 0 = no clear pending */
           static uint32_t s_alert_hold_t = 0U;   /* back-off after a failed clear */
+          /* [FIX 2026-11-21 review] Hands off while the EXTI confirm is
+           * pending: clearing the latch mid-confirm made it read "high" and
+           * drop the trip; a steady overload re-latched every ~2.4 ms and
+           * the INA228 OCP never fired. The confirm owns that case. */
           if (g_output_enabled && !g_hw_fault &&
+              g_ina_alert_pending_tick == 0U &&
               (int32_t)(g_fault_suppress_until - now) <= 0 &&
               (int32_t)(now - g_fault_suppress_until) >= 200 &&
               HAL_GPIO_ReadPin(INA228_ALERT_GPIO_Port, INA228_ALERT_Pin) == GPIO_PIN_RESET) {
@@ -2703,8 +2734,9 @@ void Fault_Clear(void) {
     g_fault_pending_beep = 0;
     g_comp_ovp_pending_tick = 0U;
     g_tpd_flt_pending_tick = 0U;
+    g_ina_alert_pending_tick = 0U;
     __set_PRIMASK(primask);
-    INA228_ClearAlertLatch(&g_ina);   /* I2C — outside the critical section */
+    INA228_ClearAlertLatch(&g_ina);  /* I2C — outside the critical section */
 }
 
 /* ---------------------------------------------------------------------------
@@ -3020,7 +3052,43 @@ static void tpd_flt_confirm_tick(uint32_t now) {   /* IRQs masked by caller */
     }
 }
 
-/* SysTick (1 ms) entry for both confirm-before-latch paths. */
+/* [FIX 2026-11-21] INA228 ALERT confirm — same ESD scheme. ALERT (PB11) is
+ * LATCHED in the INA228 (ALATCH), so a real over-limit holds the pin low until
+ * firmware clears it; a spark on the trace only pulses it. The falling-edge
+ * EXTI arms; SysTick dispatches the normal OCP retry policy if the pin is
+ * still low INA_ALERT_CONFIRM_MS later, else counts a glitch. A pending trip is
+ * DROPPED inside a suppression window: a latch left low across it is caught
+ * by the main-loop ALERT level poll (clear latch, re-check) — no nuisance trip,
+ * and the LTC4368 breaker covers hard faults in hardware meanwhile. */
+#define INA_ALERT_CONFIRM_MS 2U
+static volatile uint32_t g_ina_alert_pending_tick = 0U;
+volatile uint32_t g_ina_alert_glitches = 0U;
+
+static void ina_alert_arm(void) {
+    if (g_ina_alert_pending_tick == 0U) {
+        uint32_t now = HAL_GetTick();
+        g_ina_alert_pending_tick = now ? now : 1U;
+    }
+}
+
+static void ina_alert_confirm_tick(uint32_t now) {   /* IRQs masked by caller */
+    uint32_t armed = g_ina_alert_pending_tick;
+    if (armed == 0U) return;
+    if (!g_output_enabled || g_hw_fault ||
+        (int32_t)(g_fault_suppress_until - now) > 0) {
+        g_ina_alert_pending_tick = 0U;
+        return;
+    }
+    if (HAL_GPIO_ReadPin(INA228_ALERT_GPIO_Port, INA228_ALERT_Pin) != GPIO_PIN_RESET) {
+        g_ina_alert_pending_tick = 0U;
+        g_ina_alert_glitches++;
+    } else if ((now - armed) >= INA_ALERT_CONFIRM_MS) {
+        g_ina_alert_pending_tick = 0U;
+        ocp_handle_trip(FAULT_INA228_OCP);
+    }
+}
+
+/* SysTick (1 ms) entry for the confirm-before-latch paths. */
 void Fault_ConfirmTick(void) {
     /* [FIX 2026-11-15 review] Vbus_InputMv sampling: start one ADC3 conversion
      * per 1 ms tick (LL masks the rs-type CR bits). */
@@ -3038,6 +3106,7 @@ void Fault_ConfirmTick(void) {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
     tpd_flt_confirm_tick(HAL_GetTick());
+    ina_alert_confirm_tick(HAL_GetTick());
     __set_PRIMASK(primask);
 }
 
@@ -3163,9 +3232,9 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     }
 
     if (GPIO_Pin == INA228_ALERT_Pin) {
-        if (g_output_enabled && !g_hw_fault) {
-            ocp_handle_trip(FAULT_INA228_OCP);
-        }
+        /* [FIX 2026-11-21] ARM only — ina_alert_confirm_tick() trips if the
+         * (latched) ALERT is still low INA_ALERT_CONFIRM_MS later. */
+        if (g_output_enabled && !g_hw_fault) ina_alert_arm();
     }
     else if (GPIO_Pin == LM5166_FGOOD_Pin) {
         /* PGOOD is informational only — if the 3.3V rail truly fails, the

@@ -1636,7 +1636,7 @@ async function fwHello() {
       if (!(appmax > 0) || !(chunk > 0)) throw new Error('malformed HELLO reply: ' + line);
       return { appmax, chunk };
     } catch (e) {
-      if (attempt === 5) throw new Error('bootloader handshake failed: ' + e.message);
+      if (attempt === 5) throw new Error('bootloader handshake failed: ' + e.message + ' (the device may have booted back into the app - replug the charger and retry)');
       fwLog('HELLO attempt ' + attempt + ': ' + e.message, true);
       await fwSleep(1000);
     }

@@ -131,12 +131,12 @@ set 9V 2A               # auto-select with current limit
 fault=<0|1> src=<n> [NAME]
 fasttrips=<n>                  INA310 fast-trip events since boot
 ovpglitches=<n> ovplatch=<n>   COMP1 OVP transients rejected; last OVP latch reason (0 none, 1 sustained, 2 glitch burst)
-ccglitches=<n>                 TPD4S480 CC-protection FLT transients rejected
+ccglitches=<n> ocpglitches=<n> TPD4S480 FLT / INA228 OCP-alert transients rejected
 ```
 
 `NAME` is one of `INA228_OCP`, `COMP1_OVP` (hardware comparator OVP), `SW_OVP` (contract-relative software OVP, 1 s sustained), `LTC4368`, `INA310_FASTTRIP`, `VOUT_LOST`, `TPD4S480`, `LM5166_PG`, `OPP`, `TIMER`, `AH_LIMIT`, `WH_LIMIT`, `CHARGE_COMPLETE`, `THERMAL`.
 
-COMP1 OVP and TPD4S480 faults are *confirmed before latching* (ESD immunity): a COMP1 trip must persist ≥1–2 ms (or 5 transients within 100 ms) and a TPD4S480 FLT ≥5 ms; shorter transients are discarded and counted in `ovpglitches` / `ccglitches`. The LTC4368 hardware OVP (~55 V) still acts in microseconds.
+COMP1 OVP and TPD4S480 faults are *confirmed before latching* (ESD immunity): a COMP1 trip must persist ≥1–2 ms (or 5 transients within 100 ms) a TPD4S480 FLT ≥5 ms and an INA228 OCP alert ≥2 ms (the alert is latched in the INA228, so a real over-limit always persists); shorter transients are discarded and counted in `ovpglitches` / `ccglitches` / `ocpglitches`. The LTC4368 hardware OVP (~55 V) still acts in microseconds.
 
 ### Sequences
 
@@ -196,7 +196,7 @@ When enabled, every sent/received PD message (except GoodCRC) is emitted as an u
 | `selftest` (alias `test`) | Walk all advertised PDOs and report pass/fail per step. The confirm (`OK`) must be on its own line; aborts on any fault or if the output is switched off |
 | `diag` | One line of reset/crash diagnostics from backup registers: `rst=<flags>[(crash)] boots=N stage=<last boot stage of previous boot> fault=<type> nfault=N fault_pc lr cfsr hfsr bl_mbox=N ecc_set=N vin=<charger VBUS mV, -1 = n/a>`. Stages: 1 pre-PD, 2 PD done, 3 clock switched, 4 selector, 5 settle done, 6 main loop |
 | `reboot` | Turns the output off, flushes pending settings (skipped in EPR), then full MCU reset (NVIC) |
-| `fwup` (aliases `fwupd`, `bootloader`) | Step down to 5 V, then enter the custom AxxPD bootloader for a USB firmware update via the web dashboard or `Tools/axxpd_fwup.py`. Replies `+FWUP` and resets, or `-FWUP <reason>` if it cannot reach a 5 V contract. If no host talks to the bootloader for 30 s (and no erase has started) it resets back into the app. Once the sink has entered EPR mode it cannot step back out on its own (no sink-initiated EPR exit in the PD stack), so `fwup` refuses even at a 5 V contract — `reboot` first (or replug the charger); `axxpd_fwup.py` does this automatically |
+| `fwup` (aliases `fwupd`, `bootloader`) | Step down to 5 V, then enter the custom AxxPD bootloader for a USB firmware update via the web dashboard or `Tools/axxpd_fwup.py`. Replies `+FWUP` and resets, or `-FWUP <reason>` if it cannot reach a 5 V contract. If no host talks to the bootloader for 30 s (and no erase has started) it resets back into the app. In EPR mode (entered on every boot with an EPR charger, to list 28 V+; the PD stack has no sink-initiated EPR exit) it replies `+FWUP leaving EPR via reboot...`, reboots, negotiates a plain 5 V SPR contract with no EPR/USB, then enters the bootloader by itself (needs the PC data port powering the board, which it does during an update) |
 | `dfu` | Jump to the STM32 ROM (system memory) DFU bootloader for recovery via USB DFU / USART1. Refused while the output is on or in EPR. Power cycle or reset to return to AxxPD |
 | `trace on\|off` | Enable/disable diagnostic prints ([CC]/[RX]/[TX]/[UCPD] + PE state trace / `#EVT PE_STATE`). `trace` alone queries the state |
 | `stat` | Dump UCPD ISR counters (TX ok/fail/requests, RX msgend/err/ovr/etc.) |

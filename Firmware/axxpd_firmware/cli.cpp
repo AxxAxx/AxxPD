@@ -882,38 +882,45 @@ static void do_fwup() {
     }
 
     user_wants_epr = false;   // cli_poll re-pins EPR_AUTO_ENTER_DISABLED
-    /* Step down (or refuse) not only when the contract is above 5 V, but
-     * also whenever EPR MODE is still active — a sink can hold a 5 V
-     * contract *inside* EPR mode, where the source still expects the
-     * EPR keep-alive. Arming the bootloader (no PD stack) from that state
-     * collapses VBUS ~1 s after reset. The wait below only proceeds once
-     * BOTH conditions clear; otherwise the -FWUP refusal fires. */
-    if (s_dpm && (axxpd_get_negotiated_v() > 5.5f ||
-                  (s_pe != nullptr && s_pe->is_in_epr_mode()))) {
+    /* Step down to <= 5.5 V first (refuse if the source won't). EPR MODE
+     * itself can't be left from here (no sink-initiated EPR exit) — that
+     * case is handled by the reboot path below. */
+    if (s_dpm && axxpd_get_negotiated_v() > 5.5f) {
         target_mv = 5000; target_ma = 0;
         s_dpm->trigger_any(5000, 0);
         uint32_t t0 = HAL_GetTick();
         while ((uint32_t)(HAL_GetTick() - t0) < 12000U) {
             IWDG->KR = 0xAAAAU;
             axxpd_run();
-            if ((s_pe == nullptr || !s_pe->is_in_epr_mode()) &&
-                axxpd_get_negotiated_v() <= 5.5f) {
-                break;
-            }
+            if (axxpd_get_negotiated_v() <= 5.5f) break;
         }
-        if ((s_pe != nullptr && s_pe->is_in_epr_mode()) ||
-            axxpd_get_negotiated_v() > 5.5f) {
+        if (axxpd_get_negotiated_v() > 5.5f) {
             out("-FWUP could not reach a 5V contract - try again (or replug "
-                "the charger and run fwup before entering EPR)\r\n");
+                "the charger)\r\n");
             return;
         }
     }
 
-    out("+FWUP entering bootloader - use the dashboard firmware updater\r\n");
+    /* [FIX 2026-11-21] At 5 V but still in EPR MODE (every boot on an EPR
+     * charger enters EPR to list 28 V+, and pdsink has no sink-initiated EPR
+     * exit): arming the bootloader here would let the source drop VBUS ~1 s
+     * after reset (no keep-alive). Instead set a one-shot backup-register flag
+     * and reset: the next boot negotiates a plain 5 V SPR contract with no
+     * EPR, no selector and no USB, then enters the bootloader itself
+     * (main.c, FWUP_BKP_REG). The PC sees "+FWUP", the app port vanishes and
+     * the bootloader port appears a few seconds later — same host flow.
+     * The board stays powered through the source's hard reset because the
+     * PC's data port feeds it (D5). Settings are not flushed (no flash write
+     * in EPR); the old -FWUP refusal path had the same limitation. */
+    bool epr_reboot = (s_pe != nullptr && s_pe->is_in_epr_mode());
+
+    out(epr_reboot ? "+FWUP leaving EPR via reboot, then entering bootloader\r\n"
+                   : "+FWUP entering bootloader - use the dashboard firmware updater\r\n");
     out("power-cycle the device to return to the app without updating\r\n");
 
-    // safe here: guaranteed 5 V SPR. [FIX 2026-11-15] Settings_ProcessDeferred()
-    // only committed after its idle window, so a change made <2 s earlier was lost.
+    // [FIX 2026-11-15] Settings_ProcessDeferred() only committed after its idle
+    // window, so a change made <2 s earlier was lost. Writes flash only in SPR
+    // (skipped internally while in EPR mode).
     flush_settings_before_reset();
 
     // On-screen notice (persists on the panel through the reset).
@@ -930,13 +937,22 @@ static void do_fwup() {
 
     HAL_Delay(50);   // let the CDC ack drain to the host
 
-    // Arm the bootloader-request mailbox (magic + complement — survives
-    // NVIC_SystemReset, cleared by the bootloader on every boot).
+    if (epr_reboot) {
+        FWUP_BKP_REG = FWUP_BKP_MAGIC;   // consumed by the next boot (main.c)
+        __DSB();
+        NVIC_SystemReset();
+    }
+    cli_enter_bootloader();
+}
+
+// Arm the bootloader-request mailbox (magic + complement — survives
+// NVIC_SystemReset, cleared by the bootloader on every boot) and reset.
+// Also called from main.c's fwup-from-EPR boot path.
+extern "C" void cli_enter_bootloader(void) {
     volatile uint32_t *req = (volatile uint32_t *)BL_REQ_ADDR;
     req[0] = BL_REQ_MAGIC;
     req[1] = ~BL_REQ_MAGIC;
     __DSB();
-
     NVIC_SystemReset();
 }
 
@@ -1613,6 +1629,7 @@ static void do_protect_ovp(const char* arg) {
 extern volatile uint32_t g_ina310_trip_count;  /* rev 1.4 fast-trip event counter */
 extern volatile uint32_t g_comp_ovp_glitches;  /* COMP1 OVP transients rejected by confirm */
 extern volatile uint32_t g_tpd_flt_glitches;   /* TPD4S480 FLT transients rejected by confirm */
+extern volatile uint32_t g_ina_alert_glitches; /* INA228 ALERT transients rejected by confirm */
 extern volatile uint8_t  g_comp_ovp_latch_why; /* last COMP1 latch: 1=sustained, 2=burst */
 
 static void do_protect_status() {
@@ -1639,7 +1656,8 @@ static void do_protect_status() {
     snprintf(b, sizeof(b), "ovpglitches=%lu ovplatch=%u", (unsigned long)g_comp_ovp_glitches,
              (unsigned)g_comp_ovp_latch_why);
     out(b); outln();
-    snprintf(b, sizeof(b), "ccglitches=%lu", (unsigned long)g_tpd_flt_glitches);
+    snprintf(b, sizeof(b), "ccglitches=%lu ocpglitches=%lu", (unsigned long)g_tpd_flt_glitches,
+             (unsigned long)g_ina_alert_glitches);
     out(b); outln();
 }
 

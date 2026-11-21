@@ -246,6 +246,13 @@ void       Timer_Stop(void);
 #define DIAG_BKP_NMI_REG     (TAMP->BKP13R)  /* [15:0] BL mailbox arms, [31:16] settings ECC erases */
 #define DIAG_BKP_MAGIC       0xD1A60001u
 #define DIAG_STAGE_CRASH_BIT 0x100u          /* set by fault/error handlers before reset */
+
+/* [FIX 2026-11-21] fwup-from-EPR one-shot: cli.cpp do_fwup() sets it and
+ * resets; the next boot consumes it, negotiates a plain 5 V SPR contract (no
+ * EPR/selector/USB) and enters the bootloader via cli_enter_bootloader(). */
+#define FWUP_BKP_REG         (TAMP->BKP14R)
+#define FWUP_BKP_MAGIC       0xF0B0E7A1u
+void cli_enter_bootloader(void);             /* arm BL mailbox + reset (cli.cpp) */
 #define DIAG_FAULT_HARD      1U
 #define DIAG_FAULT_MEM       2U
 #define DIAG_FAULT_BUS       3U

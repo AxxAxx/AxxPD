@@ -188,7 +188,12 @@ def enter_bootloader(ser, port):
     ser = open_port(port, timeout_s=20.0)  # [FIX 2026-11-15] same unit
     ser.reset_input_buffer()
     ser.write(b"\nHELLO\n")
-    hello = expect(ser, "+HELLO AxxPD-BL", timeout_s=5.0)
+    try:
+        hello = expect(ser, "+HELLO AxxPD-BL", timeout_s=5.0)
+    except RuntimeError as e:
+        raise RuntimeError(f"{e} - bootloader did not answer; the device may have "
+                           "booted back into the app (no 5 V contract after leaving "
+                           "EPR?). Replug the charger and retry") from None
     print(f"  {hello}")
     return ser
 

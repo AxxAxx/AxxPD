@@ -5,9 +5,11 @@ A small custom bootloader lives at `0x08000000`; the **app is linked at `0x08006
 behind it (see `Firmware/bootloader/bl_layout.h`). `make all` builds both `AxxPD_boot.bin`
 and the header-patched `AxxPD.bin`. Firmware update = the web dashboard's Firmware Update
 panel or `python Tools/axxpd_fwup.py` (both drive `fwup` + the bootloader USB protocol),
-or ROM DFU / SWD for recovery. NOTE: `fwup` refuses while the sink is in EPR mode even at
-a 5 V contract (pdsink has no sink-initiated EPR exit) — `axxpd_fwup.py` auto-falls-back
-to `reboot` first.
+or ROM DFU / SWD for recovery. NOTE (2026-11-21): in EPR mode (every boot on an EPR
+charger enters it to list 28 V+; pdsink has no sink-initiated EPR exit) `fwup` sets a one-shot
+flag (TAMP BKP14R) and reboots; that boot negotiates plain 5 V SPR (no EPR/USB/selector, ≤15 s)
+and enters the bootloader itself. Relies on the PC data port powering the board (D5). The old
+`-FWUP` → `reboot` fallback in `axxpd_fwup.py` remains for older firmware. NOT yet HW-tested.
 
 ---
 
@@ -71,7 +73,10 @@ Piezo test result: ~23+23 spikes rejected with output ON; one sustained (>1 ms) 
 after 10–15 direct close hits remains. **Rest is hardware (next spin):** RC on PB1 V_SENSE,
 external pull-up + cap on TPD FLT (PF1 has internal pull-up only), enclosure bond at H4 →
 1 MΩ ‖ 4.7 nF ≥2 kV (currently hard GND), verify anodizing contact at the screw.
-Still open in firmware: INA228 ALERT EXTI has the same single-edge pattern (no ESD trip seen).
+INA228 ALERT (2026-11-21): same confirm scheme — EXTI arms, SysTick trips via `ocp_handle_trip` if
+still low ≥2 ms (chip latch → real trips persist), else `ocpglitches`. The main-loop ALERT safety
+net must NOT clear the latch while a confirm is pending (review-found: ping-pong = OCP never
+fires). Adds ~1–2 ms to soft-OCP latency. NOT yet HW-tested.
 Self-test on the current bench charger (SPR only, 6 PDOs): 43–44/47 — EPR n/a, PPS-min reads high
 (no-load cap decay), and **`setpdo 3` (Fixed 12 V) intermittently lands at 5 V**. A/B-tested:
 identical on the pre-change `68c3928` build → pre-existing PD/charger behavior, not this fix.
