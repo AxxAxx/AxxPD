@@ -13,7 +13,66 @@ and enters the bootloader itself. Relies on the PC data port powering the board 
 
 ---
 
-## Audit fix batch (2026-11-15) — newest
+## Branch `fixes-and-ui-v2` (2026-11-27) — newest, NOT flashed, NOT merged
+
+**Bug fixes** (`2ed91f6`..`7dfd347`, plus `55733e0`) from a three-agent Fable review:
+- **PD.**
+  - A by-position trigger is one-shot: it converts to variant+mV.
+  - `axxpd_unexpected_contract_change()` turns the output off if the PD voltage changes without a request. It is evaluated on an RDO change only, which ignores the caps/RDO transient.
+  - SPR AVS decode.
+  - Suppress-window tick wrap.
+  - EPR give-up re-pins a stale position trigger.
+- **Settings.** No forced settings flash write in EPR while the output is on.
+- **Protection.**
+  - Raw INA samples feed SW-OVP, VOUT_LOST and OPP; OPP confirms over 8 samples (80 ms).
+  - `swovp_ref` and the auto-off timer reset per session.
+  - ON/OFF in an OCP retry gap = OFF.
+- **CLI.**
+  - Strict number parsing (no hex, exponent or trailing junk).
+  - `:CONF:OCP/OVP` range-checked; a bare number above 6 / 55 is read as mA/mV.
+  - `setpdo` errors.
+  - `:SOUR:VOLT` reachability check.
+  - `spr` cannot leave active EPR (pdsink has no sink-initiated exit).
+- **Stream.** Temperatures always in °C.
+- **Tools.**
+  - `fwup.py` checks the image CRC before erase.
+  - The dashboard reconnect re-finds the port.
+  - The selftest restores OVP/OCP in `finally`.
+- **CI.**
+  - The release ships the header-patched `AxxPD.bin` and `AxxPD_boot.bin`.
+  - The flash gate uses the 230 KB app region, failing above 95 % and warning above 90 %.
+
+**Front-panel UI v3** (`fbf91d0`..`2139d0d`). Spec and research: session scratchpad `uxr/UI_v3_spec.md` (§10 overrides).
+- **Screens.** 5 screens: HOME, LIST (presets + PDOs), GRAPH, STATS, SET.
+- **Buttons.**
+  - SELECT tap = next screen.
+  - SELECT hold (600 ms, with a fill in the bar cell above the key) = the named action.
+  - −/+ never change screen.
+- **Live vs pending.**
+  - **Live:** small steps inside a PPS/AVS range go out as APDO-only requests (`axxpd_request_apdo`). They are trailing-edge, gated on the previous request completing plus 250 ms, and limited to 0.5 V per step with the output on. They use an 80 / 100 ms suppression window outside the 3 s chain cap.
+  - **Pending:** fixed, EPR and gap jumps become a yellow "NOT SENT" change. Applying it with the output on turns the output OFF first. "Applied" and ON wait for PE Ready plus VBUS within tolerance.
+- **Lock.** The −/+ chord, detected in the driver (`BTN_CHORD_BEGIN`/`LOCK`), undoes only a fresh, unsent first step.
+- **Confirms.** tap = No, hold = Yes, 10 s = No.
+- **Settings.** tap = OK, hold = BACK; numeric edits work on a copy.
+- **LIM** is shown only when armed.
+- **Button events.** The extended events are opt-in (`Buttons_SetExtended`), so the boot selector keeps the old events and timing.
+- **Simulator.** A host simulator of the real UI code is in the session scratchpad `uiwork/sim`.
+
+**Size.** App 222052 B = 94.3 % of the region, close to the 95 % gate.
+
+**Bench tests needed:**
+- live PPS/AVS ramps under load (no nuisance trips, no false "PD voltage changed-OFF");
+- back-to-back PPS requests;
+- fixed↔PPS crossings with the output on;
+- LIM trip;
+- chord with real fingers;
+- hold-fill smoothness;
+- the boot selector feels unchanged;
+- the self-test tool;
+- EPR LIST plus deferred saves;
+- the earlier P1/P2/P3/P6 protection items.
+
+## Audit fix batch (2026-11-15)
 
 Two Fable audits (full firmware + "freeze after PDO select") → ~30 fixes, implemented by three
 parallel agents (bootloader / PD+CLI / core), merged, then reviewed by two independent reviewers

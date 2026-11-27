@@ -44,7 +44,7 @@ An assembled unit is available through [Crowd Supply](https://www.crowdsupply.co
 
 Plug a USB-C PD charger into AxxPD. After the splash screen, the **boot PDO selector** lists the voltages your charger supports — use **UP/DOWN** to pick one and **SELECT** to confirm (or wait 10 s for a safe auto-select of ≤ 20 V). The **Dashboard** then shows live V/I/W.
 
-The four buttons are **UP/DOWN** (adjust / navigate, hold to repeat), **SELECT** (confirm / cycle screens / edit) and **POWER** (short: output on/off; long: off). The output starts **OFF**; the status bar turns green when it is live.
+The four buttons are **−** and **+** (change what the screen shows, hold to repeat), **SELECT** (tap: next screen; hold: the action named above the key in the bottom bar) and **ON/OFF** (output on/off; long: always off). The output starts **OFF**; the status bar turns green when it is live. See [User Interface](#user-interface) below.
 
 To control it from a PC, connect a USB-C data cable and open [the dashboard](./Tools/AxxPD_Dashboard.html) in Chrome or Edge 89+ (WebSerial required), or use any serial terminal at 115200 baud and type `help`.
 
@@ -70,14 +70,29 @@ The LTC4368 hot-swap controller drives back-to-back MOSFETs; the COMP1/DAC backu
 
 ## User Interface
 
-Six screens, cycled with SELECT:
+One rule set on every screen:
+- **−/+** change what the screen shows. They never change screen.
+- **SELECT tap** goes to the next screen.
+- **SELECT hold** does what the bottom bar names in the cell above the key, for example `hold: USE 20.0V`. The cell fills while you hold.
+- **ON/OFF** only ever switches the output.
 
-1. **Dashboard** — large V/I/W readout; set voltage/current with live edit and CC/CV indication.
-2. **PDOs** — scrollable source capabilities incl. EPR AVS, plus cable e-marker info.
-3. **Graph** — rolling V/I plot, one sample per pixel for smooth scrolling; selectable 5/10/30/60 s window. Optional **autoscale current** (Settings > Display) zooms the current axis to 2× the load current (sampled 1 s after output-on) instead of the charger's maximum, so small loads stay readable.
-4. **Presets** — five named slots, stored in flash.
-5. **Energy** — session runtime, Wh/Ah, plus average and peak I/P (long-press SELECT resets).
-6. **Settings** — grouped menus: Mode, Display, Sound, Protection, Tools, Calibration, System.
+Five screens, cycled with a SELECT tap:
+
+1. **HOME** — large V/I/W readout with CC/CV indication.
+   - −/+ change the set voltage; hold SELECT to switch −/+ to the current limit (LIM).
+   - Small steps inside the charger's PPS/AVS range apply **live**, like on a bench supply.
+   - A jump that needs another PDO becomes a **pending** change (yellow box and yellow bar, "NOT SENT"). Hold SELECT to apply it; if the output is on, it turns off first.
+   - Tap SELECT twice, or wait 10 s, to cancel a pending change.
+2. **LIST** — presets and the charger's PDOs in one list. −/+ move the cursor; hold SELECT to USE an entry, or to SAVE the present V/I into an empty preset slot.
+3. **GRAPH** — rolling V/I plot, one sample per pixel for smooth scrolling.
+   - −/+ select the 5/10/30/60 s window.
+   - Optional **autoscale current** (Settings > Display) zooms the current axis to 2× the load current, sampled 1 s after output-on, instead of the charger's maximum, so small loads stay readable.
+4. **STATS** — session runtime, Wh/Ah, plus average and peak I/P. Hold SELECT to reset, then hold again to confirm.
+5. **SET** — preview of the main settings; hold SELECT to open **Settings** (Mode, Display, Sound, Protection, Tools, Calibration, System). Inside Settings, tap = OK and hold = BACK.
+
+**Lock:** hold **−** and **+** together for 1 s, or use Settings > "Lock keys now". While locked, any key shows how to unlock, and ON/OFF can still turn the output off.
+
+Destructive actions (Load defaults, Save & reboot, Clear presets, Stats reset, Self-test) ask for confirmation: tap = No, hold = Yes.
 
 Defaults: output OFF at boot, OCP 5.5 A, OVP 55 V, 3-retry, 10 s graph window. Settings persist in the last 2 KB flash page (magic + CRC).
 
