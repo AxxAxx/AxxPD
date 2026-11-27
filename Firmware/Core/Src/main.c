@@ -289,6 +289,16 @@ static uint32_t last_ina_slow_ms = 0U;
  * function statics they persisted across sessions). */
 static uint32_t swovp_since = 0U;
 static uint32_t vlost_since = 0U;
+/* [FIX 2026-11-27] P5: held software-OVP reference (V), was a function static
+ * that survived across output sessions (a stale high reference from the last
+ * session could hold the threshold up). Reset in Output_Enable(). */
+static float    swovp_ref   = 0.0f;
+/* [FIX 2026-11-27] P6: OPP confirm counter (consecutive raw samples). */
+static uint8_t  opp_over_n  = 0U;
+#define OPP_CONFIRM_SAMPLES      3U       /* x INA228_SAMPLE_PERIOD_MS = 30 ms */
+/* [FIX 2026-11-27] P1: set around an Output_Disable() that must not store the
+ * present contract as the "last V/I" boot-restore value. */
+static uint8_t  s_skip_last_save = 0U;
 static float    s_vlost_nv_prev = 0.0f;   /* last seen contract voltage */
 static uint32_t s_vlost_nv_tick = 0U;     /* tick it last changed */
 #define VOUT_CONTRACT_SETTLE_MS  1000U    /* > tSrcTransition + PPS/AVS/fixed ramp */
@@ -1109,6 +1119,33 @@ int main(void)
           g_output_enabled = 0;
       }
 
+      /* [FIX 2026-11-27] P1 safety net — the negotiated voltage changed while
+       * the output is on (or in an OCP retry gap) and no UI/CLI/seq request
+       * explains it (see axxpd_unexpected_contract_change): the source moved
+       * VBUS on its own, e.g. after re-sending Source_Capabilities. Turn the
+       * output off rather than hand the load a voltage nobody asked for.
+       * Not a latched fault (nothing is broken; PWR re-arms at the voltage now
+       * shown) — recorded in the fault log + a flash message + #EVT. The
+       * unrequested voltage is NOT saved as "last V" for the boot restore.
+       * Polled every pass so the tracker stays current while the output is off. */
+      {
+          uint32_t chg_mv = axxpd_unexpected_contract_change();
+          if (chg_mv != 0U && (g_output_enabled || ocp_retry_pending) && !g_hw_fault) {
+              s_skip_last_save = 1U;
+              Output_Disable();
+              s_skip_last_save = 0U;
+              FaultLog_Push(FAULT_PD_VCHANGE, (uint16_t)chg_mv, meas_ma());
+              UI_FlashMessage("PD voltage changed-OFF", 6000U);
+              Buzzer_Disable();
+              if (g_stream_enabled) {
+                  char ebuf[40];
+                  int en = snprintf(ebuf, sizeof(ebuf), "#EVT PD_VCHANGE_OFF %lu\r\n",
+                                    (unsigned long)chg_mv);
+                  if (en > 0) CDC_Transmit_Blocking((const uint8_t *)ebuf, (uint16_t)en, 50);
+              }
+          }
+      }
+
       /* [FIX 2026-08-02] Fail-safe invariant: a latched hardware fault must
        * imply the output is OFF. Every internal fault site pairs g_hw_fault=1
        * with Output_Disable(), but external callers can break the pairing —
@@ -1285,11 +1322,27 @@ int main(void)
           /* Software protection checks (only on a fresh, valid reading) */
           if (g_output_enabled && !g_hw_fault && g_ina_valid &&
               (int32_t)(g_fault_suppress_until - now) <= 0) {
-              /* OPP: check power vs settings limit */
+              /* [FIX 2026-11-27] P6: these checks use the latest RAW sample
+               * (voltage_raw_v / current_raw_a), not the 8-sample display
+               * average, which added ~80 ms of lag on top of every dwell (the
+               * "30 ms" dead-open dwell was ~110 ms). A raw sample is still a
+               * 16x hardware average inside the INA228, and every check keeps
+               * a dwell that any single contrary sample restarts, so sample
+               * noise cannot trip them. */
+              float raw_v = g_ina_reading.voltage_raw_v;
+              float raw_a = g_ina_reading.current_raw_a;
+              /* OPP: check power vs settings limit. The moving average used to
+               * be the only spike filter here; on raw samples the limit must
+               * be exceeded on OPP_CONFIRM_SAMPLES consecutive samples. */
               {
                   uint16_t opp = Settings_GetOpp100mw();
-                  if (opp > 0U && g_ina_reading.power_w * 10.0f > (float)opp) {
-                      fault_latch(FAULT_OPP, meas_mv(), meas_ma());
+                  if (opp > 0U && raw_v * raw_a * 10.0f > (float)opp) {
+                      if (++opp_over_n >= OPP_CONFIRM_SAMPLES) {
+                          opp_over_n = 0U;
+                          fault_latch(FAULT_OPP, meas_mv(), meas_ma());
+                      }
+                  } else {
+                      opp_over_n = 0U;
                   }
               }
               /* [FIX 2026-08-01] Contract-relative software OVP. The hardware
@@ -1321,17 +1374,17 @@ int main(void)
                * new*1.2+2V latches exactly as before. Fail-safe: the
                * reference can never drop below the live contract. */
               {
-                  static float    swovp_ref   = 0.0f;   /* held OVP reference (V) */
+                  /* swovp_ref (held OVP reference, V) is file scope — P5 */
                   float nv = axxpd_get_negotiated_v();  /* contract V, 0 if none */
                   if (nv <= 1.0f) {
                       swovp_ref = 0.0f;                 /* no contract — check idle */
                   } else if (nv >= swovp_ref) {
                       swovp_ref = nv;                   /* steady state / up-step */
-                  } else if (g_ina_reading.voltage_v < (nv * 1.20f + 2.0f)) {
+                  } else if (raw_v < (nv * 1.20f + 2.0f)) {
                       swovp_ref = nv;                   /* caps below new threshold — relax */
                   }                                     /* else: hold old reference */
                   if (swovp_ref > 1.0f &&
-                      g_ina_reading.voltage_v > (swovp_ref * 1.20f + 2.0f)) {
+                      raw_v > (swovp_ref * 1.20f + 2.0f)) {
                       if (swovp_since == 0U) swovp_since = now ? now : 1U;
                       else if ((now - swovp_since) >= OVP_SW_SUSTAIN_MS) {
                           swovp_since = 0U;
@@ -1379,9 +1432,9 @@ int main(void)
               {
                   float nv = axxpd_get_negotiated_v();  /* contract V, 0 if none */
                   uint8_t variable = (axxpd_is_pps_active() || axxpd_is_avs_active()) ? 1U : 0U;
-                  uint8_t dead_open = (g_ina_reading.voltage_v < (nv * 0.25f)) &&
-                                      (g_ina_reading.current_a < VOUT_OPEN_A);
-                  uint8_t collapsed = (g_ina_reading.voltage_v < (nv * 0.40f));
+                  uint8_t dead_open = (raw_v < (nv * 0.25f)) &&
+                                      (raw_a < VOUT_OPEN_A);
+                  uint8_t collapsed = (raw_v < (nv * 0.40f));
                   /* [FIX 2026-11-15] arm only on a contract that has been stable
                    * >= VOUT_CONTRACT_SETTLE_MS: a remote step (no suppression
                    * window) reads "new contract, old VOUT" until the source has
@@ -1653,7 +1706,6 @@ int main(void)
            * observe an inconsistent mix (output driven but g_output_enabled
            * still 0), dropping a fresh trip instead of deferring it to the
            * post-suppression poll. */
-          uint8_t rearmed = 0;
           __disable_irq();
           /* [FIX 2026-10-31] Re-validate under IRQ mask before energizing. The slow
            * I2C latch-clear / VOUT read above can burn ~100 ms, during which a user
@@ -1667,10 +1719,12 @@ int main(void)
               ocp_retry_count++;
               HAL_GPIO_WritePin(LTC4368_SHDN_GPIO_Port, LTC4368_SHDN_Pin, GPIO_PIN_SET);
               g_output_enabled = 1;
-              rearmed = 1;
           }
           __enable_irq();
-          if (rearmed && Settings_GetTimerSeconds() > 0) Timer_Start();
+          /* [FIX 2026-11-27] P7: no Timer_Start() here — the auto-off timer
+           * runs from Output_Enable() for the whole session (an OCP trip does
+           * not stop it), so a retry must not hand the load a fresh full
+           * timer period. */
       }
 
       /* [FIX 2026-10-31] Decay the OCP retry counter after the output survives
@@ -1847,6 +1901,15 @@ int main(void)
           } else if (ev == BTN_PWR_SHORT && !UI_IsLocked()) {
               if (UI_WantsPwrShort()) {
                   UI_HandleButton(ev);
+              } else if (!g_output_enabled && ocp_retry_pending) {
+                  /* [FIX 2026-11-27] P3: in an OCP retry gap the output is
+                   * logically ON (SHDN low for ~30 ms, re-arm pending). The
+                   * press means OFF and aborts the retry — it used to be read
+                   * as an ON request (cooldown no-op, or a toggle-ON that
+                   * reset the retry counters). */
+                  Output_Disable();
+                  Buzzer_Disable();
+                  INA228_ClearAlertLatch(&g_ina);
               } else {
                   if (!g_output_enabled && g_ntc_temp >= THERMAL_COOLDOWN_C) {
                       /* Still too hot — don't allow re-enable until the board
@@ -2768,6 +2831,8 @@ void Output_Enable(void) {
     g_ocp_total_retries = 0;
     swovp_since = 0U;   /* [FIX 2026-11-15] M4: fresh dwell trackers per session */
     vlost_since = 0U;
+    swovp_ref   = 0.0f; /* [FIX 2026-11-27] P5: no OVP reference held over from the last session */
+    opp_over_n  = 0U;
     HAL_GPIO_WritePin(BLEED_CTRL_GPIO_Port, BLEED_CTRL_Pin, GPIO_PIN_RESET);
     /* Drive SHDN high. [FIX 2026-11-15] PA1 is a plain GPIO output from init
      * (restored after MX_TIM15_Init) — no per-call HAL_GPIO_Init needed. */
@@ -2864,7 +2929,7 @@ void Output_Disable(void) {
     {
         uint32_t lv = (uint32_t)(axxpd_get_negotiated_v() * 1000.0f);
         uint32_t la = (uint32_t)(axxpd_get_negotiated_a() * 1000.0f);
-        if (lv >= 3300) Settings_SaveLastSettings(lv, la);
+        if (lv >= 3300 && !s_skip_last_save) Settings_SaveLastSettings(lv, la);
     }
 }
 

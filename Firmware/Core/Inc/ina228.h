@@ -44,6 +44,12 @@ typedef struct {
     float energy_wh;
     float charge_ah;
     float die_temp_c;
+    /* [FIX 2026-11-27] P6: latest single sample (calibrated, clamped >= 0),
+     * before the 8-sample moving average that feeds voltage_v / current_a.
+     * Time-critical software protection uses these; the display uses the
+     * averaged fields. */
+    float voltage_raw_v;
+    float current_raw_a;
 } INA228_Reading_t;
 
 /* Idle callback — called between sequential I2C reads in INA228_ReadAll().

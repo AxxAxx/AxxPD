@@ -130,6 +130,7 @@ extern volatile float g_peak_power_w;
 #define FAULT_INA310          13   /* INA310 fast-trip overcurrent (hardware rev 1.4) */
 #define FAULT_VOUT_LOST       14   /* output collapsed while ON — a tier cut it but its alert was missed (defense-in-depth) */
 #define FAULT_SW_OVP          15   /* contract-relative software OVP (INA228, 1 s sustained) — split from FAULT_COMP_OVP */
+#define FAULT_PD_VCHANGE      16   /* [FIX 2026-11-27] P1: fault-LOG-only code — output turned off because the source changed the contract voltage unrequested (never latched in g_fault_source) */
 
 #define FAULT_LOG_SIZE  8
 

@@ -364,6 +364,7 @@ HAL_StatusTypeDef INA228_ReadFast(INA228_t *dev, INA228_Reading_t *reading)
     ret = ina228_read24(dev, INA228_REG_VBUS, &raw24);
     if (ret != HAL_OK) { return ret; }
     float v = ina228_vbus_from_raw(raw24);   /* calibrated + clamped >= 0 */
+    reading->voltage_raw_v = v;            /* [FIX 2026-11-27] P6: unfiltered, for protection */
     reading->voltage_v = mavg_feed(&filt_v, v);
     if (ina228_idle_cb) ina228_idle_cb();  /* let PD stack poll between reads */
 
@@ -380,6 +381,7 @@ HAL_StatusTypeDef INA228_ReadFast(INA228_t *dev, INA228_Reading_t *reading)
     ret = ina228_read24(dev, INA228_REG_CURRENT, &raw24);
     if (ret != HAL_OK) { return ret; }
     float i = ina228_current_from_raw(raw24, dev->current_lsb);  /* calibrated + clamped >= 0 */
+    reading->current_raw_a = i;            /* [FIX 2026-11-27] P6 */
     reading->current_a = mavg_feed(&filt_i, i);
     if (ina228_idle_cb) ina228_idle_cb();
 
