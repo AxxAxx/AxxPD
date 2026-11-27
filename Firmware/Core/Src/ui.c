@@ -1859,9 +1859,15 @@ static void live_touch(uint32_t now, uint8_t rep)
         s_live = 1;
         s_live_infl = 0;
     }
-    if (!s_live_dirty) {
+    /* A fresh press always pushes the send out 400 ms (the chord window), even
+     * when an earlier step is still waiting — otherwise a second quick tap
+     * rode on the first tap's deadline and a chord on it left one step sent. */
+    if (!rep) {
         s_live_dirty = 1;
-        s_live_due = now + (rep ? 0U : 400U);
+        s_live_due = now + 400U;
+    } else if (!s_live_dirty) {
+        s_live_dirty = 1;
+        s_live_due = now;
     }
     s_live_touch = now;
 }
