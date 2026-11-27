@@ -636,6 +636,13 @@ extern "C" uint8_t axxpd_pd_ready(void) {
     return (s_pe && s_pe->is_ready()) ? 1u : 0u;
 }
 
+// Counts every power request (any DPM trigger_*() call: UI, CLI, boot, seq).
+// The front panel compares it with the value after its own last request to
+// tell whether somebody else has requested something since.
+extern "C" uint32_t axxpd_trigger_seq(void) {
+    return s_dpm ? s_dpm->get_trigger_seq() : 0U;
+}
+
 // Make the stored DPM trigger ask for what the contract already is. The
 // trigger is sticky: it is re-evaluated on every Source_Capabilities. After a
 // request the source rejected, or a contract the source changed on its own,

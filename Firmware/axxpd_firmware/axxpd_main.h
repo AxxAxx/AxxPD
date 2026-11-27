@@ -88,6 +88,7 @@ void     axxpd_ocp_rearm(void);
  *   (after a rejected request / an unrequested contract change). */
 uint8_t  axxpd_pd_ready(void);
 void     axxpd_repin_trigger(void);
+uint32_t axxpd_trigger_seq(void);   /* counts power requests from anyone (UI, CLI, boot) */
 
 #ifdef __cplusplus
 }
