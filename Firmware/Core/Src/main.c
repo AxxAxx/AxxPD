@@ -1130,14 +1130,22 @@ int main(void)
        * Polled every pass so the tracker stays current while the output is off. */
       {
           uint32_t chg_mv = axxpd_unexpected_contract_change();
+          /* Whatever the output state: the stored trigger still names the
+           * voltage that was lost, and a later Source_Capabilities would
+           * request it again by itself — e.g. output off at 20 V, the charger
+           * drops to 5 V, the user presses ON, the charger offers 20 V again
+           * and the load gets 20 V. Pin it to the contract that is there now. */
+          if (chg_mv != 0U) axxpd_repin_trigger();
+          if (chg_mv != 0U && !g_output_enabled && !ocp_retry_pending && !g_hw_fault) {
+              char cbuf[32];
+              snprintf(cbuf, sizeof(cbuf), "Charger changed to %lu.%luV",
+                       (unsigned long)(chg_mv / 1000U), (unsigned long)((chg_mv % 1000U) / 100U));
+              UI_FlashMessage(cbuf, 4000U);
+          }
           if (chg_mv != 0U && (g_output_enabled || ocp_retry_pending) && !g_hw_fault) {
               s_skip_last_save = 1U;
               Output_Disable();
               s_skip_last_save = 0U;
-              /* The stored trigger still names the voltage that was lost: a
-               * later Source_Capabilities would request it again by itself.
-               * Pin it to the contract that is there now. */
-              axxpd_repin_trigger();
               FaultLog_Push(FAULT_PD_VCHANGE, (uint16_t)chg_mv, meas_ma());
               UI_FlashMessage("PD voltage changed-OFF", 6000U);
               Buzzer_Disable();
@@ -1242,6 +1250,7 @@ int main(void)
                   if (s_restore_first == 0U) s_restore_first = now;
                   s_restore_retry = now;
                   axxpd_request_voltage(sv, Settings_GetLastCurrent());  /* SPR only */
+                  UI_NoteRequest();   /* a restored PPS current limit gets armed like a front-panel one */
               }
           }
       }

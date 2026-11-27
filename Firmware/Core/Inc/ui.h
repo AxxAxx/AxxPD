@@ -24,6 +24,7 @@ void UI_Init(void);
 void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on);
 void UI_HandleButton(ButtonEvent_t event);
 uint8_t UI_BlocksOutputOn(void); /* 1 = refuse turning the output ON now (pending / unsent / negotiating change) */
+void UI_NoteRequest(void);       /* main.c made a request on the user's behalf (boot "restore last V/I") */
 uint8_t UI_Busy(void);           /* 1 = PD request in progress or a key down: hold flash writes and autostart */
 UIScreen_t UI_GetScreen(void);
 void UI_SetLocked(uint8_t locked);

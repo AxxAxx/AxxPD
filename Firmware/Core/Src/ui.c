@@ -258,6 +258,18 @@ static uint8_t     s_live_infl = 0;      /* request sent, contract not there yet
 static uint32_t    s_live_mv = 0, s_live_lim = 0;   /* limit: 0 = none (PDO maximum) */
 static uint32_t    s_live_due = 0, s_live_sent = 0, s_live_touch = 0;
 static uint8_t     s_neg = 0, s_neg_off = 0;   /* applied request being negotiated */
+static uint32_t    s_live_req_mv = 0;    /* voltage of the live request in flight */
+/* Whose request is the contract? s_my_seq is the DPM trigger sequence after
+ * the front panel's own last request; a different value now means the CLI (or
+ * another part of the firmware) has requested something since. Then the UI
+ * neither re-pins the trigger (that would cancel their request) nor arms a
+ * current limit they did not ask for. */
+static uint32_t    s_my_seq = 0;
+static uint8_t     s_mine = 1;           /* the contract is the UI's (or the boot restore's) */
+/* A request was abandoned while still in flight (lock chord, fault, reject):
+ * ON stays refused until the PD exchange has settled. */
+static uint8_t     s_block = 0;
+static uint32_t    s_block_tick = 0;
 static uint32_t    s_neg_mv = 0, s_neg_tick = 0;
 static uint8_t     s_rep_n = 0;          /* auto-repeats since the last fresh -/+ press */
 static uint8_t     s_rep_block = 0;      /* repeat stopped at an edge: needs a fresh press */
@@ -1754,11 +1766,35 @@ static void pend_cancel(const char *why, uint32_t life_ms)
     ui_msg(why, COL_YELLOW, life_ms);
 }
 
+/* The front panel just made a power request. */
+static void req_mark(void)
+{
+    s_my_seq = axxpd_trigger_seq();
+    s_mine = 1;
+}
+
+/* Give up on the UI's own request: point the sticky DPM trigger back at the
+ * contract that is there, so it cannot land later on its own (on a
+ * Source_Capabilities re-send or the PPS refresh), and keep ON refused until
+ * the exchange has settled. Not when somebody else has requested since — the
+ * trigger is theirs then. */
+static void ui_repin(void)
+{
+    if (axxpd_trigger_seq() == s_my_seq) {
+        axxpd_repin_trigger();
+        s_my_seq = axxpd_trigger_seq();
+    }
+    s_block = 1;
+    s_block_tick = HAL_GetTick();
+}
+
 /* Drop everything half-done: pending change, unsent live step, negotiation
  * watch, numeric edit, confirm dialog, chord-undo snapshot, delayed graph
- * window change. A SELECT that is down stops counting. */
+ * window change. A SELECT that is down stops counting. A request that is
+ * still in flight is taken back (re-pin) and blocks ON until it has settled. */
 static void ui_abort_all(void)
 {
+    if (s_neg || s_live_infl) ui_repin();
     s_pend = 0;
     s_hint = 0;
     s_live = s_live_dirty = s_live_infl = 0;
@@ -1811,8 +1847,11 @@ static void ui_sync(void)
     list_build();
 }
 
-/* A live step was made: (re)start the trailing-edge send timer. */
-static void live_touch(uint32_t now)
+/* A live step was made: (re)start the trailing-edge send timer. A fresh
+ * press waits out the whole 400 ms chord window before anything is sent (the
+ * SET row shows the step at once), so the first key of a - and + chord never
+ * reaches the charger; a repeat is only paced by the sender. */
+static void live_touch(uint32_t now, uint8_t rep)
 {
     if (!s_live) {
         s_live_mv = neg_mv();
@@ -1822,7 +1861,7 @@ static void live_touch(uint32_t now)
     }
     if (!s_live_dirty) {
         s_live_dirty = 1;
-        s_live_due = now + 150U;     /* a chord's first key never reaches the charger */
+        s_live_due = now + (rep ? 0U : 400U);
     }
     s_live_touch = now;
 }
@@ -1862,6 +1901,8 @@ static void live_send(uint32_t now)
                 sup = r->avs ? LIVE_SUPPRESS_AVS_MS : LIVE_SUPPRESS_PPS_MS;
             Boot_PdoRequestCancel();     /* a user step beats the boot-PDO retry */
             axxpd_request_apdo(r->avs, 0, tgt, ma, sup);
+            req_mark();
+            s_live_req_mv = tgt;
             s_live_infl = 1;
             s_live_sent = now;
             s_undo_ok = 0;              /* it is out: no chord undo of this step */
@@ -1876,18 +1917,39 @@ static void live_send(uint32_t now)
     s_live_touch = now;
 }
 
-/* Live-step sender, every frame. First send >= 150 ms after the press; after
- * that only once the previous request shows in the contract (1 s timeout) and
- * >= 250 ms after the last send — always with the latest target. 1.5 s after
- * the last activity the SET row goes back to showing the contract and the
- * values are queued for the "restore last V/I" save (deferred, no flash write
- * here). */
+/* Live-step sender, every frame. First send 400 ms after a fresh press; after
+ * that only once the previous request shows in the contract and >= 250 ms
+ * after the last send — always with the latest target. 1.5 s after the last
+ * activity the SET row goes back to showing the contract and the values are
+ * queued for the "restore last V/I" save (deferred, no flash write here).
+ *
+ * A request the contract still does not show after 1.5 s was rejected (or the
+ * source is stuck): the live change is given up — SET snaps back to the
+ * contract, the trigger is re-pinned so the refused voltage cannot land
+ * later, the bar says so, and a key that is still held stops repeating. */
 static void live_service(uint32_t now)
 {
     if (!s_live) return;
     if (c_active == 0U) { s_live = s_live_dirty = s_live_infl = 0; return; }
-    if (s_live_infl && (axxpd_request_done() || (now - s_live_sent) >= 1000U))
-        s_live_infl = 0;
+    if (s_live_infl) {
+        if (axxpd_request_done()) {
+            s_live_infl = 0;
+        } else if ((now - s_live_sent) >= 1500U) {
+            uint32_t nv = neg_mv();
+            s_live_infl = 0;
+            if (nv != s_live_req_mv) {
+                char v[FMT_SZ];
+                ui_repin();
+                s_live = s_live_dirty = 0;
+                s_undo_ok = 0;
+                s_rep_block = 1;
+                snprintf(s_msg, sizeof(s_msg), "Rejected - now %s", fmt_mv(v, nv));
+                ui_msg(NULL, COL_RED, 3000U);
+                Buzzer_Warn();
+                return;
+            }
+        }
+    }
     if (s_live_dirty) {
         if ((int32_t)(now - s_live_due) >= 0 && !s_live_infl &&
             (now - s_live_sent) >= 250U) {
@@ -1923,10 +1985,12 @@ static void ui_request(uint32_t mv, uint32_t ma, uint8_t pos, const VRange_t *r,
         mx = pdo_max_ma(r->pdo, mv);
         if (ma >= mx) ma = 0;
         axxpd_request_apdo(r->avs, by_pos ? r->pos : 0U, mv, ma, 1000U);
+        req_mark();
     } else {
         mx = pdo_max_ma(c_pdo[pos - 1U], mv);
         if (ma >= mx) ma = 0;
         axxpd_request_pdo_position(pos);
+        req_mark();
     }
     axxpd_set_cc_limit(ma);
 
@@ -1999,6 +2063,7 @@ void UI_Init(void)
      * it wipes the "Requesting X.XV..." transition message. */
     Graph_Init();
     Buttons_SetExtended(1);     /* SELECT-down + chord events, 400/125 ms repeat */
+    s_my_seq = axxpd_trigger_seq();
     current_screen = UI_SCREEN_DASHBOARD;
 }
 
@@ -2055,18 +2120,27 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
                                 (vb + s_neg_mv / 8U + 400U >= s_neg_mv &&
                                  vb <= s_neg_mv + s_neg_mv / 8U + 400U)));
         if (ok || (now - s_neg_tick) >= 3000U) {
-            char v[FMT_SZ];
+            char v[FMT_SZ], w[FMT_SZ];
+            /* The source took the request (contract + PS_RDY) but the
+             * charger-side VBUS is still off target after 3 s: that is not a
+             * reject — say what was applied and what VBUS reads. */
+            uint8_t vbus_off = (uint8_t)(!ok && axxpd_pd_ready() &&
+                                         nv + 100U >= s_neg_mv && nv <= s_neg_mv + 100U);
             s_neg = 0;
-            if (ok && s_neg_off) {
+            if (vbus_off) {
+                snprintf(s_msg, sizeof(s_msg), "Applied %s - VBUS %s", fmt_mv(v, nv), fmt_mv(w, vb));
+                ui_msg(NULL, COL_YELLOW, 5000U);
+                s_msg_hold = s_msg_tick + 2000U;
+            } else if (ok && s_neg_off) {
                 ui_msg("Output OFF: press ON when ready", COL_YELLOW, 4000U);
             } else {
                 snprintf(s_msg, sizeof(s_msg), ok ? "Applied %s" : "Rejected - now %s", fmt_mv(v, nv));
                 ui_msg(NULL, ok ? COL_GREEN : COL_RED, ok ? 2000U : 3000U);
             }
-            if (ok) {
+            if (ok || vbus_off) {
                 save_last();            /* "restore last V/I" */
             } else {
-                axxpd_repin_trigger();
+                ui_repin();
                 Buzzer_Warn();
             }
         }
@@ -2074,10 +2148,20 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
 
     live_service(now);
 
-    /* A PPS contract below its APDO's maximum current with no limit armed
-     * (restored at boot, or set from the CLI without one): arm it, so the
-     * number LIM shows is always the one protection uses. */
-    if (!s_live && !s_neg && c_active != 0U && axxpd_get_cc_limit() == 0U &&
+    /* Somebody else (CLI, sequencer) has made a power request since the
+     * front panel's last one: the contract is theirs. */
+    if (axxpd_trigger_seq() != s_my_seq) s_mine = 0;
+
+    /* An abandoned request has settled: ON is allowed again. */
+    if (s_block && (c_active == 0U ||
+                    (axxpd_pd_ready() && (now - s_block_tick) >= 500U))) s_block = 0;
+
+    /* A PPS contract below its APDO's maximum current with no limit armed,
+     * requested by the front panel or by the boot "restore last V/I": arm
+     * it, so the number LIM shows is always the one protection uses. A
+     * contract the CLI set up is left as the CLI armed it (LIM reads "max"
+     * unless setpps V I armed its own limit). */
+    if (s_mine && !s_live && !s_neg && c_active != 0U && axxpd_get_cc_limit() == 0U &&
         pdo_kind(c_pdo[c_active - 1U]) == 1U && axxpd_pd_ready()) {
         uint32_t ma = neg_ma();
         if (ma != 0U && ma < pdo_max_ma(c_pdo[c_active - 1U], 0)) axxpd_set_cc_limit(ma);
@@ -2283,7 +2367,7 @@ static void home_step(int dir, uint8_t rep, uint32_t now)
             s_rep_block = 1;
             return;
         }
-        live_touch(now);
+        live_touch(now, rep);
         s_live_lim = (n >= mx) ? 0U : n;
         return;
     }
@@ -2328,7 +2412,7 @@ static void home_step(int dir, uint8_t rep, uint32_t now)
         s_hint = 0;
         s_ctx++;
     } else {
-        live_touch(now);
+        live_touch(now, rep);
         s_live_mv = n;
     }
 }
@@ -2689,7 +2773,11 @@ uint8_t UI_IsLocked(void) { return ui_locked; }
  *  (OFF always works.) */
 uint8_t UI_BlocksOutputOn(void)
 {
-    if (s_neg || s_live_dirty || s_live_infl) return 1;
+    if (s_neg) return 1;                /* the bar already says "Negotiating..." */
+    if (s_live_dirty || s_live_infl || s_block) {
+        ui_msg("Wait - adjusting", COL_YELLOW, 1500U);
+        return 1;
+    }
     if (s_pend && !ui_locked) {
         ui_msg("Apply or cancel first", COL_YELLOW, 2000U);
         return 1;
@@ -2697,12 +2785,19 @@ uint8_t UI_BlocksOutputOn(void)
     return 0;
 }
 
+/** main.c made a power request on the user's behalf (boot "restore last
+ *  V/I"): treat the resulting contract like one the front panel requested. */
+void UI_NoteRequest(void)
+{
+    req_mark();
+}
+
 /** 1 while the front panel has something in progress with the charger (or a
  *  key is down): no deferred flash write (its page erase stalls the PD tick)
  *  and no boot autostart now. Pure query, no side effects. */
 uint8_t UI_Busy(void)
 {
-    return (uint8_t)(s_pend || s_neg || s_live_dirty || s_live_infl || Buttons_AnyDown());
+    return (uint8_t)(s_pend || s_neg || s_live_dirty || s_live_infl || s_block || Buttons_AnyDown());
 }
 
 /** Tool state-machine tick — call from the main loop every iteration.
