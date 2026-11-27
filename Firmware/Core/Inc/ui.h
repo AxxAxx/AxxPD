@@ -9,26 +9,26 @@
 #include "ina228.h"
 #include "buttons.h"
 
+/* The carousel, in SELECT-tap order. The settings menu is not a screen of its
+ * own: it opens from UI_SCREEN_SETTINGS (the SET preview) with a hold. */
 typedef enum {
-    UI_SCREEN_DASHBOARD,
-    UI_SCREEN_PDOS,
+    UI_SCREEN_DASHBOARD,    /* HOME  */
+    UI_SCREEN_LIST,         /* presets + PDOs */
     UI_SCREEN_GRAPH,
-    UI_SCREEN_PRESETS,
-    UI_SCREEN_ENERGY,
-    UI_SCREEN_SETTINGS,
+    UI_SCREEN_STATS,        /* energy / session statistics */
+    UI_SCREEN_SETTINGS,     /* SET   */
     UI_SCREEN_COUNT,
 } UIScreen_t;
 
 void UI_Init(void);
 void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on);
 void UI_HandleButton(ButtonEvent_t event);
-uint8_t UI_WantsPwrShort(void);  /* Returns 1 if UI should handle PWR_SHORT instead of output toggle */
+uint8_t UI_BlocksOutputOn(void); /* 1 = refuse turning the output ON now (pending change / negotiating) */
 UIScreen_t UI_GetScreen(void);
 void UI_SetLocked(uint8_t locked);
 uint8_t UI_IsLocked(void);
 void UI_ToolTick(INA228_Reading_t *reading);  /* Call from main loop every iteration for tool state machines */
-/* [FIX 2026-11-15] Show a transient yellow message at the bottom of the content
- * area for life_ms. msg must stay valid (static storage) while shown. */
+/* Show a transient yellow message in the bottom bar for life_ms (text is copied). */
 void UI_FlashMessage(const char *msg, uint32_t life_ms);
 uint8_t UI_FaultActive(void);  /* 1 while an unacknowledged hardware fault owns the screen (red overlay) */
 

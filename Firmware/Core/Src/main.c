@@ -1076,8 +1076,8 @@ int main(void)
 
   UI_Init();
 
-  /* "Start locked": boot into locked mode — all buttons rejected except a
-   * SELECT hold (SEL_LONG), which unlocks. */
+  /* "Start locked": boot into locked mode — all buttons rejected except
+   * - and + held together for 1 s, which unlocks. */
   if (Settings_GetStartLocked()) {
       UI_SetLocked(1);
   }
@@ -1879,8 +1879,12 @@ int main(void)
        * then like double-presses when the backlog drained. */
       for (ButtonEvent_t ev = Buttons_GetEvent(); ev != BTN_NONE;
            ev = Buttons_GetEvent()) {
+          /* Click on a press/tap/hold event. Not on repeats, and not on the
+           * extra main-UI events (SELECT going down, the - and + chord): the
+           * SELECT tap or hold that follows clicks, the lock toggle beeps. */
           if (ev != BTN_PWR_LONG
-              && ev != BTN_INC_REPEAT && ev != BTN_DEC_REPEAT) {
+              && ev != BTN_INC_REPEAT && ev != BTN_DEC_REPEAT
+              && ev != BTN_SEL_DOWN && ev != BTN_CHORD_BEGIN && ev != BTN_CHORD_LOCK) {
               Buzzer_Click();
           }
           /* [FIX 2026-11-15] I15: the UI lock never blocks turning the output
@@ -1898,9 +1902,7 @@ int main(void)
               Output_Disable();
               Buzzer_Disable();
           } else if (ev == BTN_PWR_SHORT && !UI_IsLocked()) {
-              if (UI_WantsPwrShort()) {
-                  UI_HandleButton(ev);
-              } else if (!g_output_enabled && ocp_retry_pending) {
+              if (!g_output_enabled && ocp_retry_pending) {
                   /* [FIX 2026-11-27] P3: in an OCP retry gap the output is
                    * logically ON (SHDN low for ~30 ms, re-arm pending). The
                    * press means OFF and aborts the retry — it used to be read
@@ -1917,10 +1919,12 @@ int main(void)
                        * thermal fault also resets g_fault_source, and an
                        * unplugged NTC reads -273 so it never blocks here. */
                       Buzzer_Fault();
-                  } else if (!g_output_enabled && UI_GetScreen() == UI_SCREEN_SETTINGS) {
-                      /* Can't arm the output from the settings screen — give the
+                  } else if (!g_output_enabled && UI_BlocksOutputOn()) {
+                      /* The UI refuses ON while a voltage change is pending
+                       * ("Apply or cancel first") or being negotiated — give the
                        * normal, audible turn-off tone (the short fault chirp here
-                       * was too quiet to notice). */
+                       * was too quiet to notice). The settings menu no longer
+                       * blocks the output key. */
                       Buzzer_Disable();
                   } else if (!g_output_enabled &&
                              (uint32_t)(HAL_GetTick() - g_output_enable_tick) < OUTPUT_TOGGLE_COOLDOWN_MS) {
