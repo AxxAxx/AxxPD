@@ -28,18 +28,25 @@ jobs:
         TEXT=$(echo "$SIZE_OUTPUT" | tail -1 | awk '{print $1}')
         DATA=$(echo "$SIZE_OUTPUT" | tail -1 | awk '{print $2}')
         FLASH_USED=$((TEXT + DATA))
-        FLASH_TOTAL=262144  # 256 KB
+        # The app does not own the whole 256 KB part: the bootloader takes
+        # the first 24 KB (app starts at 0x08006000), which leaves the app
+        # region of 230 KB = 235520 bytes (FLASH LENGTH in
+        # STM32G491CCUX_FLASH.ld, APP_MAX_SIZE in bootloader/bl_layout.h).
+        # Measuring against 262144 made the gate read ~9 points too low.
+        FLASH_TOTAL=235520  # app region: 230 KB behind the 24 KB bootloader
         PERCENT=$((FLASH_USED * 100 / FLASH_TOTAL))
 
         echo "Flash usage: ${FLASH_USED} / ${FLASH_TOTAL} bytes (${PERCENT}%)"
         echo ""
 
-        # Fail if over 90%
-        if [ "$PERCENT" -gt 90 ]; then
-          echo "::error::Flash usage ${PERCENT}% exceeds 90% limit (${FLASH_USED} / ${FLASH_TOTAL} bytes)"
+        # Against the real region the app already sits at ~91 %, so the old
+        # "fail above 90 %" would fail every build. Fail above 95 % (about
+        # 11.7 KB of headroom left at that point), warn above 90 %.
+        if [ "$PERCENT" -gt 95 ]; then
+          echo "::error::Flash usage ${PERCENT}% exceeds 95% limit (${FLASH_USED} / ${FLASH_TOTAL} bytes)"
           exit 1
-        elif [ "$PERCENT" -gt 85 ]; then
-          echo "::warning::Flash usage ${PERCENT}% is above 85% (${FLASH_USED} / ${FLASH_TOTAL} bytes)"
+        elif [ "$PERCENT" -gt 90 ]; then
+          echo "::warning::Flash usage ${PERCENT}% is above 90% (${FLASH_USED} / ${FLASH_TOTAL} bytes)"
         else
           echo "Flash usage OK (${PERCENT}%)"
         fi
@@ -52,7 +59,7 @@ jobs:
         DATA=$(echo "$SIZE_OUTPUT" | tail -1 | awk '{print $2}')
         BSS=$(echo "$SIZE_OUTPUT" | tail -1 | awk '{print $3}')
         FLASH_USED=$((TEXT + DATA))
-        FLASH_TOTAL=262144
+        FLASH_TOTAL=235520  # app region (see the check step)
         PERCENT=$((FLASH_USED * 100 / FLASH_TOTAL))
         RAM_USED=$((DATA + BSS))
         RAM_TOTAL=114688  # 112 KB
@@ -61,7 +68,7 @@ jobs:
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "| Region | Used | Total | Usage |" >> $GITHUB_STEP_SUMMARY
         echo "|--------|------|-------|-------|" >> $GITHUB_STEP_SUMMARY
-        echo "| Flash  | ${FLASH_USED} B | ${FLASH_TOTAL} B (256 KB) | **${PERCENT}%** |" >> $GITHUB_STEP_SUMMARY
+        echo "| Flash  | ${FLASH_USED} B | ${FLASH_TOTAL} B (230 KB app region) | **${PERCENT}%** |" >> $GITHUB_STEP_SUMMARY
         echo "| RAM    | ${RAM_USED} B | ${RAM_TOTAL} B (112 KB) | **$((RAM_USED * 100 / RAM_TOTAL))%** |" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "\`\`\`" >> $GITHUB_STEP_SUMMARY

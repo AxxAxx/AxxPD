@@ -15,14 +15,19 @@ jobs:
     - name: Build Docker image (compiles firmware)
       run: cd Firmware && docker build -t axxpd-builder -f Containerfile .
 
+    # The release .bin files are the ones `make` produced inside the image.
+    # AxxPD.bin there is already header-patched (tools/patch_app_header.py:
+    # image size + CRC32 at 0x200). A raw `objcopy` of the ELF is NOT - the
+    # bootloader, the dashboard and Tools/axxpd_fwup.py all reject it.
+    #   AxxPD-<tag>.bin       app image  -> USB update, or SWD @ 0x08006000
+    #   AxxPD_boot-<tag>.bin  bootloader -> SWD @ 0x08000000 (blank units only)
     - name: Extract .bin and .elf
       run: |
         docker create --name axxpd-build axxpd-builder
         docker cp axxpd-build:/app/build/AxxPD.elf ./AxxPD-${GITHUB_REF_NAME}.elf
+        docker cp axxpd-build:/app/build/AxxPD.bin ./AxxPD-${GITHUB_REF_NAME}.bin
+        docker cp axxpd-build:/app/build/AxxPD_boot.bin ./AxxPD_boot-${GITHUB_REF_NAME}.bin
         docker rm axxpd-build
-        docker run --rm axxpd-builder \
-          arm-none-eabi-objcopy -O binary /app/build/AxxPD.elf /dev/stdout \
-          > AxxPD-${GITHUB_REF_NAME}.bin
 
     - name: Report firmware size
       run: |
@@ -33,6 +38,7 @@ jobs:
       with:
         files: |
           AxxPD-*.bin
+          AxxPD_boot-*.bin
           AxxPD-*.elf
         generate_release_notes: true
       env:
