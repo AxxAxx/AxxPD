@@ -334,11 +334,27 @@ def test_voltage_sweep(ser, pdos, n_random):
     return pdos
 
 
-def test_measurement(ser):
+def pick_fixed_pdo(ser, pdos, prefer_v=15.0):
+    """[FIX 2026-11-27] Choose the Fixed PDO for groups D/E by VOLTAGE from the
+    source caps. They used to hard-code `setpdo 3` = 15 V, which is 12 V (or a
+    PPS slot, or nothing) on many chargers. Preference: the SPR Fixed PDO
+    closest to prefer_v among those above 5 V, else any Fixed PDO.
+    Returns (position, volts)."""
+    fixed = [p for p in (pdos or fetch_pdos(ser, "list", 3.0))
+             if p["type"] == "FIXED" and p["mode"] == "SPR"]
+    if not fixed:
+        return 1, 5.0            # PDO 1 is always vSafe5V
+    above5 = [p for p in fixed if p["v_nom"] > 5.5] or fixed
+    best = min(above5, key=lambda p: abs(p["v_nom"] - prefer_v))
+    return best["pos"], best["v_nom"]
+
+
+def test_measurement(ser, pdos=None):
     group("D. Measurement subsystem")
-    # settle on 15V fixed, output on
-    request_and_measure(ser, "setpdo 3", 15.0, "fixed")
-    ct_v = meas_v(ser) or 15.0
+    # settle on a mid-range Fixed PDO (15 V when the source has one), output on
+    pos, pv = pick_fixed_pdo(ser, pdos)
+    request_and_measure(ser, f"setpdo {pos}", pv, "fixed")
+    ct_v = meas_v(ser) or pv
 
     m = meas_full(ser)
     check("`meas` parses V/I/Tdie/Tntc/i2c", m is not None, "" if m else "no meas line")
@@ -371,12 +387,13 @@ def test_measurement(ser):
           len(tvals) == 2 and all(TEMP_LO <= t <= TEMP_HI for t in tvals), tline[:40])
 
 
-def test_output(ser):
+def test_output(ser, pdos=None):
     group("E. Output enable/disable (no load)")
-    request_and_measure(ser, "setpdo 3", 15.0, "fixed")   # 15V contract
+    pos, pv = pick_fixed_pdo(ser, pdos)                     # picked by voltage
+    request_and_measure(ser, f"setpdo {pos}", pv, "fixed")
     send(ser, "on"); time.sleep(OUTPUT_COOLDOWN_S)
     von = meas_v(ser)
-    check("Output ON -> VBUS present (~15V)", von is not None and von > 12.0, f"{von}V")
+    check(f"Output ON -> VBUS present (~{pv:.0f}V)", von is not None and von > 0.8 * pv, f"{von}V")
     send(ser, "off"); time.sleep(OUTPUT_COOLDOWN_S + 1.0)   # bleed resistor discharge
     voff = meas_v(ser)
     check("Output OFF -> VBUS collapses (<3V)", voff is not None and voff < 3.0, f"{voff}V")
@@ -385,9 +402,32 @@ def test_output(ser):
 def test_protection(ser):
     group("F. Protection configuration")
     # remember originals to restore (:CONF? returns mV / mA)
-    ovp0_mv = first_float(" ".join(query(ser, ":CONF:OVP?", 1.0)))
-    ocp0_ma = first_float(" ".join(query(ser, ":CONF:OCP?", 1.0)))
+    # [FIX 2026-11-27] The restore runs in `finally`, so a failed check or an
+    # exception can no longer leave the unit at the test limits (OVP 50 V /
+    # OCP 6 A). The initial read is retried; if it still fails, the firmware
+    # defaults (55 V / 5.5 A) are restored rather than nothing.
+    def read_conf(cmd, lo, hi):
+        for _ in range(3):
+            v = first_float(" ".join(query(ser, cmd, 1.0)))
+            if v is not None and lo <= v <= hi:
+                return v
+        return None
 
+    ovp0_mv = read_conf(":CONF:OVP?", 5000, 55000)
+    ocp0_ma = read_conf(":CONF:OCP?", 100, 6000)
+    try:
+        _protection_checks(ser)
+    finally:
+        if ovp0_mv is None or ocp0_ma is None:
+            print("    [WARN] could not read the original OVP/OCP - restoring defaults (55 V / 5.5 A)")
+        try:
+            query(ser, f"protect ovp {int(round((ovp0_mv or 55000) / 1000))}V", 1.0)
+            query(ser, f"protect ocp {(ocp0_ma or 5500) / 1000:.1f}A", 1.0)
+        except Exception as e:   # port gone: nothing more can be done here
+            print(f"    [WARN] OVP/OCP restore failed: {e}")
+
+
+def _protection_checks(ser):
     r = " ".join(query(ser, "protect ovp 50V", 1.0))
     check("Set OVP=50V (confirmation)", "50" in r and "OVP" in r.upper(), r[:40])
     rb = first_float(" ".join(query(ser, ":CONF:OVP?", 1.0)))   # mV
@@ -411,12 +451,6 @@ def test_protection(ser):
           or re.search(r"fault\s*=\s*0", st) is not None, st[:40])
     cl = " ".join(query(ser, "protect clear", 1.0))
     check("`protect clear` clears faults", "clear" in cl.lower(), cl[:40])
-
-    # restore originals (convert mV/mA back to V/A for the CLI)
-    if ovp0_mv:
-        query(ser, f"protect ovp {int(round(ovp0_mv / 1000))}V", 1.0)
-    if ocp0_ma:
-        query(ser, f"protect ocp {ocp0_ma / 1000:.1f}A", 1.0)
 
 
 def test_epr(ser):
@@ -609,8 +643,8 @@ def main():
         test_identity_scpi(ser)
         pdos = test_capability(ser)
         pdos = test_voltage_sweep(ser, pdos, args.random)
-        test_measurement(ser)
-        test_output(ser)
+        test_measurement(ser, pdos)
+        test_output(ser, pdos)
         test_protection(ser)
         test_epr(ser)
         test_faultlog(ser)
