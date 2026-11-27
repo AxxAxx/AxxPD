@@ -294,8 +294,15 @@ def main():
         import os
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "..", "Firmware", "build", "AxxPD.bin")
-    with open(path, "rb") as f:
-        image = f.read()
+    # [FIX 2026-11-27] a missing/unreadable image is a one-line error, not a traceback
+    try:
+        with open(path, "rb") as f:
+            image = f.read()
+    except FileNotFoundError:
+        raise SystemExit(f"ERROR: image not found: {path}\n"
+                         "       build the firmware first (make) or pass the path to AxxPD.bin")
+    except OSError as e:
+        raise SystemExit(f"ERROR: cannot read {path}: {e}")
 
     if len(image) < HDR_OFF + 32 or len(image) % 8 != 0:
         raise SystemExit(f"{path}: not a padded AxxPD image (size {len(image)})")
@@ -306,6 +313,17 @@ def main():
         raise SystemExit(f"{path}: app header magic missing at 0x{HDR_OFF:X}")
     if hsize != len(image) or hcrc == 0xFFFFFFFF:
         raise SystemExit(f"{path}: header not patched (run make / patch_app_header.py)")
+    # [FIX 2026-11-27] Verify the whole-image CRC32 BEFORE touching the device
+    # (same computation as tools/patch_app_header.py and the dashboard's
+    # fwValidate: zlib CRC32 over the image with the 4 header CRC bytes read
+    # as zero). A corrupt/truncated file used to be found only by the
+    # bootloader's VERIFY — after the old app had already been erased.
+    tmp = bytearray(image)
+    struct.pack_into("<I", tmp, HDR_OFF + 12, 0)
+    calc = zlib.crc32(bytes(tmp)) & 0xFFFFFFFF
+    if calc != hcrc:
+        raise SystemExit(f"{path}: CRC mismatch (header 0x{hcrc:08X}, computed "
+                         f"0x{calc:08X}) - corrupt file? Nothing was sent to the device.")
     ver = image[HDR_OFF + 16:HDR_OFF + 32].split(b"\0")[0].decode(errors="replace")
     print(f"uploading AxxPD v{ver} from {path}")
 
@@ -316,14 +334,32 @@ def main():
         found = find_ports()
         if len(found) > 1:
             raise SystemExit(f"several AxxPD devices found ({', '.join(found)}) - pick one with --port")
-    ser = open_port(port, timeout_s=10.0)
-    port = ser.port
-    print(f"port: {port}")
     try:
-        ser = enter_bootloader(ser, port)
-        upload(ser, image)
+        ser = open_port(port, timeout_s=10.0)
     except RuntimeError as e:
         raise SystemExit(f"ERROR: {e}")
+    port = ser.port
+    print(f"port: {port}")
+    # [FIX 2026-11-27] Port errors (unplug, write timeout, access denied) and
+    # protocol errors mid-update end with a clear next step instead of a
+    # traceback. Once the bootloader has answered, the device STAYS in the
+    # bootloader on any failure (it only boots an image whose CRC verifies),
+    # so re-running this script resumes from HELLO.
+    in_bl = False
+    try:
+        ser = enter_bootloader(ser, port)
+        in_bl = True
+        upload(ser, image)
+    except (RuntimeError, OSError, serial.SerialException) as e:
+        kind = "serial port error" if isinstance(e, (OSError, serial.SerialException)) else "update failed"
+        if in_bl:
+            hint = ("The device is waiting in the bootloader - "
+                    "it is not bricked.\n       Check the cable and simply re-run this "
+                    "script to resume the update.")
+        else:
+            hint = ("The firmware on the device was not touched. Check the cable / "
+                    "close other serial programs and re-run.")
+        raise SystemExit(f"ERROR: {kind}: {e}\n       {hint}")
     finally:
         try:
             ser.close()
