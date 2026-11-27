@@ -568,6 +568,18 @@ void Settings_SaveLastSettings(uint32_t mv, uint32_t ma)
     Settings_Save();
 }
 
+/** Same, but through the coalesced deferred path: no flash write in the
+ *  caller's context (a page erase stalls the PD tick for 20-40 ms). The write
+ *  happens ~2 s after the last change via Settings_ProcessDeferred(), which
+ *  keeps the EPR / output-on deferral rules. Used for live front-panel steps. */
+void Settings_SetLastDeferred(uint32_t mv, uint32_t ma)
+{
+    if (settings.last_voltage_mv == mv && settings.last_current_ma == ma) return;
+    settings.last_voltage_mv = mv;
+    settings.last_current_ma = ma;
+    Settings_SaveDeferred();
+}
+
 
 /* ------------------------------------------------------------------ */
 /*  Preset accessors                                                  */
@@ -610,6 +622,14 @@ void Settings_PresetDelete(uint8_t index)
     Settings_Save();
 }
 
+/** Erase all preset slots (Settings > System > Clear presets). */
+void Settings_PresetsClear(void)
+{
+    memset(settings.presets, 0, sizeof(settings.presets));
+    settings.preset_count = 0;
+    Settings_Save();
+}
+
 /* ------------------------------------------------------------------ */
 /*  Numeric protection threshold accessors                            */
 /* ------------------------------------------------------------------ */
@@ -649,108 +669,64 @@ uint32_t Settings_GetNumericValue(uint16_t mi)
 }
 
 /**
- * Adjust a numeric setting by delta (+1 or -1 step).
- * Each item has its own step size and min/max clamp.
+ * Step a numeric menu value: returns v moved by delta steps, clamped (or
+ * wrapped, for the enumerated items) to the item's range. Pure - nothing is
+ * stored, so the settings menu can edit a working copy and commit on accept.
+ *   OCP 100 mA 100..6000 | OVP 1 V 5..55 V | OPP 1 W 0..240 W (0=off)
+ *   Timer 30 s 0..3600 | Ah 100 mAh 0..100 Ah | Wh 1 Wh 0..500 Wh
+ *   CC thresh 50 mA 0..5 A | CC hold 5 s 5..300 | cal +-10 mV/mA in 0.1 steps
+ *   OCP retry 0..2 and graph window 0..3 wrap around.
  */
-void Settings_SetNumeric(uint16_t mi, int32_t delta)
+int32_t Settings_NumericStep(uint16_t mi, int32_t v, int32_t delta)
+{
+    int32_t step = 1, lo = 0, hi;
+    uint8_t wrap = 0;
+    switch (mi) {
+        case MI_OCP_LIMIT:           step = 100;  lo = 100;  hi = 6000;   break;
+        case MI_OVP_LIMIT:           step = 1000; lo = 5000; hi = 55000;  break;
+        case MI_OPP_LIMIT:           step = 10;   hi = 2400;              break;
+        case MI_TIMER:               step = 30;   hi = 3600;              break;
+        case MI_AH_LIMIT:            step = 100;  hi = 100000;            break;
+        case MI_WH_LIMIT:            step = 1000; hi = 500000;            break;
+        case MI_CHARGE_COMPLETE_MA:  step = 50;   hi = 5000;              break;
+        case MI_CHARGE_COMPLETE_SEC: step = 5;    lo = 5;    hi = 300;    break;
+        case MI_OCP_RETRY:           hi = 2; wrap = 1;                    break;
+        case MI_GRAPH_WINDOW:        hi = 3; wrap = 1;                    break;
+        case MI_CAL_V:
+        case MI_CAL_I:               step = 100;  lo = -10000; hi = 10000; break;
+        default:                     return v;
+    }
+    v += delta * step;
+    if (v < lo) v = wrap ? hi : lo;
+    if (v > hi) v = wrap ? lo : hi;
+    return v;
+}
+
+/** Store a numeric menu value (already range-checked by Settings_NumericStep)
+ *  and schedule the coalesced flash write. */
+void Settings_SetNumericValue(uint16_t mi, int32_t v)
 {
     switch (mi) {
-        case MI_OCP_LIMIT: {
-            /* Step 100 mA, range 100..6000 mA */
-            int32_t v = (int32_t)settings.ocp_ma + delta * 100;
-            if (v < 100)  v = 100;
-            if (v > 6000) v = 6000;
-            settings.ocp_ma = (uint16_t)v;
-            break;
-        }
-        case MI_OVP_LIMIT: {
-            /* Step 1000 mV, range 5000..55000 mV */
-            int32_t v = (int32_t)settings.ovp_mv + delta * 1000;
-            if (v < 5000)  v = 5000;
-            if (v > 55000) v = 55000;
-            settings.ovp_mv = (uint16_t)v;
-            break;
-        }
-        case MI_OPP_LIMIT: {
-            /* Step 10 (=1W), range 0..2400 (0=disabled, 1W..240W) */
-            int32_t v = (int32_t)settings.opp_100mw + delta * 10;
-            if (v < 0)    v = 0;
-            if (v > 2400) v = 2400;
-            settings.opp_100mw = (uint16_t)v;
-            break;
-        }
-        case MI_TIMER: {
-            /* Step 30 s, range 0..3600 s, 0=disabled */
-            int32_t v = (int32_t)settings.timer_seconds + delta * 30;
-            if (v < 0)    v = 0;
-            if (v > 3600) v = 3600;
-            settings.timer_seconds = (uint16_t)v;
-            break;
-        }
-        case MI_AH_LIMIT: {
-            /* Step 100 mAh, range 0..100000 mAh (100Ah), 0=disabled */
-            int32_t v = (int32_t)settings.ah_limit_mah + delta * 100;
-            if (v < 0)       v = 0;
-            if (v > 100000)  v = 100000;
-            settings.ah_limit_mah = (uint32_t)v;
-            break;
-        }
-        case MI_WH_LIMIT: {
-            /* Step 1000 mWh (=1Wh), range 0..500000 mWh (500Wh), 0=disabled */
-            int32_t v = (int32_t)settings.wh_limit_mwh + delta * 1000;
-            if (v < 0)       v = 0;
-            if (v > 500000)  v = 500000;
-            settings.wh_limit_mwh = (uint32_t)v;
-            break;
-        }
-        case MI_CHARGE_COMPLETE_MA: {
-            int32_t v = (int32_t)settings.charge_complete_ma + delta * 50;
-            if (v < 0) v = 0;
-            if (v > 5000) v = 5000;
-            settings.charge_complete_ma = (uint16_t)v;
-            break;
-        }
-        case MI_CHARGE_COMPLETE_SEC: {
-            int32_t v = (int32_t)settings.charge_complete_sec + delta * 5;
-            if (v < 5) v = 5;
-            if (v > 300) v = 300;
-            settings.charge_complete_sec = (uint16_t)v;
-            break;
-        }
-        case MI_OCP_RETRY: {
-            /* Cycle through 3 values: 0=latch, 1=retry-once, 2=retry-3x */
-            int32_t v = (int32_t)settings.ocp_retry + delta;
-            if (v < 0) v = 2;
-            if (v > 2) v = 0;
-            settings.ocp_retry = (uint8_t)v;
-            break;
-        }
-        case MI_GRAPH_WINDOW: {
-            /* Cycle through 4 values: 0=5s, 1=10s, 2=30s, 3=60s */
-            int32_t v = (int32_t)settings.graph_window + delta;
-            if (v < 0) v = 3;
-            if (v > 3) v = 0;
-            settings.graph_window = (uint8_t)v;
-            break;
-        }
-        case MI_CAL_V: {
-            /* Step 100 uV (0.1mV), range ±10000 uV (±10mV) */
-            int32_t v = (int32_t)settings.cal_v_offset_uv + delta * 100;
-            if (v < -10000) v = -10000;
-            if (v >  10000) v =  10000;
-            settings.cal_v_offset_uv = (int16_t)v;
-            break;
-        }
-        case MI_CAL_I: {
-            /* Step 100 uA (0.1mA), range ±10000 uA (±10mA) */
-            int32_t v = (int32_t)settings.cal_i_offset_ua + delta * 100;
-            if (v < -10000) v = -10000;
-            if (v >  10000) v =  10000;
-            settings.cal_i_offset_ua = (int16_t)v;
-            break;
-        }
-        default:
-            return;
+        case MI_OCP_LIMIT:           settings.ocp_ma = (uint16_t)v;              break;
+        case MI_OVP_LIMIT:           settings.ovp_mv = (uint16_t)v;              break;
+        case MI_OPP_LIMIT:           settings.opp_100mw = (uint16_t)v;           break;
+        case MI_TIMER:               settings.timer_seconds = (uint16_t)v;       break;
+        case MI_AH_LIMIT:            settings.ah_limit_mah = (uint32_t)v;        break;
+        case MI_WH_LIMIT:            settings.wh_limit_mwh = (uint32_t)v;        break;
+        case MI_CHARGE_COMPLETE_MA:  settings.charge_complete_ma = (uint16_t)v;  break;
+        case MI_CHARGE_COMPLETE_SEC: settings.charge_complete_sec = (uint16_t)v; break;
+        case MI_OCP_RETRY:           settings.ocp_retry = (uint8_t)v;            break;
+        case MI_GRAPH_WINDOW:        settings.graph_window = (uint8_t)v;         break;
+        case MI_CAL_V:               settings.cal_v_offset_uv = (int16_t)v;      break;
+        case MI_CAL_I:               settings.cal_i_offset_ua = (int16_t)v;      break;
+        default:                     return;
     }
-    Settings_SaveDeferred();  /* coalesce rapid INC/DEC steps into one flash write */
+    Settings_SaveDeferred();  /* coalesce rapid changes into one flash write */
+}
+
+/** Adjust a numeric setting by delta steps (CLI and remote callers). */
+void Settings_SetNumeric(uint16_t mi, int32_t delta)
+{
+    Settings_SetNumericValue(mi,
+        Settings_NumericStep(mi, (int32_t)Settings_GetNumericValue(mi), delta));
 }

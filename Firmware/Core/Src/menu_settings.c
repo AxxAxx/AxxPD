@@ -23,7 +23,6 @@ const MI_Entry g_mi_table[] = {
     { MI_POWER_ON_BOOT,   (uint8_t)offsetof(Settings_t, power_on_boot),   "Power on boot"   },
     { MI_START_LOCKED,    (uint8_t)offsetof(Settings_t, start_locked),    "Start locked"    },
     { MI_BOOT_SELECTOR,   (uint8_t)offsetof(Settings_t, boot_selector),   "Boot PDO select"  },
-    { MI_SERIAL_TERMINAL, (uint8_t)offsetof(Settings_t, serial_terminal), "Serial terminal"  },
     { MI_SPLASH_SCREEN,   (uint8_t)offsetof(Settings_t, splash_screen),   "Splash screen"    },
     /* Display group */
     { MI_TEMP_UNIT,       (uint8_t)offsetof(Settings_t, temp_fahrenheit), "Temp unit"        },
@@ -53,6 +52,8 @@ const MI_Entry g_mi_table[] = {
     { MI_VERSION,         MI_NO_FLASH,                                    "Version"          },
     { MI_LOAD_DEFAULT,    MI_NO_FLASH,                                    "Load defaults"    },
     { MI_SAVE_REBOOT,     MI_NO_FLASH,                                    "Save & Reboot"    },
+    { MI_CLEAR_PRESETS,   MI_NO_FLASH,                                    "Clear presets"    },
+    { MI_LOCK_NOW,        MI_NO_FLASH,                                    "Lock keys now"    },
 };
 
 const uint8_t g_mi_table_size = sizeof(g_mi_table) / sizeof(g_mi_table[0]);
@@ -61,7 +62,7 @@ const uint8_t g_mi_table_size = sizeof(g_mi_table) / sizeof(g_mi_table[0]);
 /*  Menu groups                                                        */
 /* ------------------------------------------------------------------ */
 static const uint16_t mode_items[] = {
-    MI_REMEMBER_BOOT, MI_POWER_ON_BOOT, MI_START_LOCKED, MI_BOOT_SELECTOR, MI_SERIAL_TERMINAL, MI_SPLASH_SCREEN
+    MI_REMEMBER_BOOT, MI_POWER_ON_BOOT, MI_START_LOCKED, MI_BOOT_SELECTOR, MI_SPLASH_SCREEN
 };
 
 static const uint16_t display_items[] = {
@@ -86,7 +87,7 @@ static const uint16_t calibration_items[] = {
 };
 
 static const uint16_t system_items[] = {
-    MI_VERSION, MI_LOAD_DEFAULT, MI_SAVE_REBOOT
+    MI_LOCK_NOW, MI_VERSION, MI_LOAD_DEFAULT, MI_CLEAR_PRESETS, MI_SAVE_REBOOT
 };
 
 const MenuGroup g_menu_groups[] = {
@@ -124,82 +125,64 @@ uint8_t Menu_IsNumeric(uint16_t mi)
             mi == MI_GRAPH_WINDOW);
 }
 
+const char* Menu_FormatNumeric(uint16_t mi, int32_t v)
+{
+    static char nbuf[20];
+    uint32_t u = (uint32_t)v;
+    switch (mi) {
+        case MI_OCP_LIMIT:
+            snprintf(nbuf, sizeof(nbuf), "%lu.%luA", u / 1000UL, (u % 1000UL) / 100UL);
+            return nbuf;
+        case MI_OVP_LIMIT:
+            snprintf(nbuf, sizeof(nbuf), "%luV", u / 1000UL);
+            return nbuf;
+        case MI_OPP_LIMIT:
+            snprintf(nbuf, sizeof(nbuf), "%luW", u / 10UL);
+            return nbuf;
+        case MI_TIMER:
+            if (u == 0) return "OFF";
+            snprintf(nbuf, sizeof(nbuf), "%lus", u);
+            return nbuf;
+        case MI_AH_LIMIT:
+            if (u == 0) return "OFF";
+            snprintf(nbuf, sizeof(nbuf), "%lu.%luAh", u / 1000UL, (u % 1000UL) / 100UL);
+            return nbuf;
+        case MI_WH_LIMIT:
+            if (u == 0) return "OFF";
+            snprintf(nbuf, sizeof(nbuf), "%luWh", u / 1000UL);
+            return nbuf;
+        case MI_OCP_RETRY:
+            if (u == 0) return "Latch";
+            if (u == 1) return "1 retry";
+            return "3 retries";
+        case MI_GRAPH_WINDOW:
+            switch (u) {
+                case 0:  return "5s";
+                case 2:  return "30s";
+                case 3:  return "60s";
+                default: return "10s";
+            }
+        case MI_CHARGE_COMPLETE_MA:
+            if (u == 0) return "OFF";
+            snprintf(nbuf, sizeof(nbuf), "%lumA", u);
+            return nbuf;
+        case MI_CHARGE_COMPLETE_SEC:
+            snprintf(nbuf, sizeof(nbuf), "%lus", u);
+            return nbuf;
+        case MI_CAL_V:
+        case MI_CAL_I:
+            snprintf(nbuf, sizeof(nbuf), "%+.1f%s", (double)((float)v / 1000.0f),
+                     (mi == MI_CAL_V) ? "mV" : "mA");
+            return nbuf;
+        default: return "--";
+    }
+}
+
 const char* Menu_GetValueStr(uint16_t mi)
 {
-    /* Numeric items — format with units into a static buffer */
+    /* Numeric items - format the stored value with units */
     if (Menu_IsNumeric(mi)) {
-        static char nbuf[20];
-        switch (mi) {
-            case MI_OCP_LIMIT: {
-                uint32_t ma = Settings_GetOcpMa();
-                snprintf(nbuf, sizeof(nbuf), "%lu.%luA", ma / 1000UL, (ma % 1000UL) / 100UL);
-                return nbuf;
-            }
-            case MI_OVP_LIMIT: {
-                uint32_t mv = Settings_GetOvpMv();
-                snprintf(nbuf, sizeof(nbuf), "%luV", mv / 1000UL);
-                return nbuf;
-            }
-            case MI_OPP_LIMIT: {
-                uint32_t w = (uint32_t)Settings_GetOpp100mw() / 10UL;
-                snprintf(nbuf, sizeof(nbuf), "%luW", w);
-                return nbuf;
-            }
-            case MI_TIMER: {
-                uint32_t s = Settings_GetTimerSeconds();
-                if (s == 0) return "OFF";
-                snprintf(nbuf, sizeof(nbuf), "%lus", s);
-                return nbuf;
-            }
-            case MI_AH_LIMIT: {
-                uint32_t mah = Settings_GetAhLimitMah();
-                if (mah == 0) return "OFF";
-                snprintf(nbuf, sizeof(nbuf), "%lu.%luAh", mah / 1000UL, (mah % 1000UL) / 100UL);
-                return nbuf;
-            }
-            case MI_WH_LIMIT: {
-                uint32_t mwh = Settings_GetWhLimitMwh();
-                if (mwh == 0) return "OFF";
-                snprintf(nbuf, sizeof(nbuf), "%luWh", mwh / 1000UL);
-                return nbuf;
-            }
-            case MI_OCP_RETRY: {
-                uint8_t r = Settings_GetOcpRetry();
-                if (r == 0) return "Latch";
-                if (r == 1) return "1 retry";
-                return "3 retries";
-            }
-            case MI_GRAPH_WINDOW: {
-                switch (Settings_GetGraphWindow()) {
-                    case 0:  return "5s";
-                    case 2:  return "30s";
-                    case 3:  return "60s";
-                    default: return "10s";
-                }
-            }
-            case MI_CHARGE_COMPLETE_MA: {
-                uint32_t ma = Settings_GetChargeCompleteMa();
-                if (ma == 0) return "OFF";
-                snprintf(nbuf, sizeof(nbuf), "%lumA", ma);
-                return nbuf;
-            }
-            case MI_CHARGE_COMPLETE_SEC: {
-                uint32_t s = Settings_GetChargeCompleteSec();
-                snprintf(nbuf, sizeof(nbuf), "%lus", s);
-                return nbuf;
-            }
-            case MI_CAL_V: {
-                float mv = (float)Settings_GetCalVOffsetUv() / 1000.0f;
-                snprintf(nbuf, sizeof(nbuf), "%+.1fmV", (double)mv);
-                return nbuf;
-            }
-            case MI_CAL_I: {
-                float ma = (float)Settings_GetCalIOffsetUa() / 1000.0f;
-                snprintf(nbuf, sizeof(nbuf), "%+.1fmA", (double)ma);
-                return nbuf;
-            }
-            default: return "--";
-        }
+        return Menu_FormatNumeric(mi, (int32_t)Settings_GetNumericValue(mi));
     }
 
     /* Temperature unit — display "C" or "F" instead of YES/NO */

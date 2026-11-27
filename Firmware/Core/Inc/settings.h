@@ -44,7 +44,7 @@ typedef struct {
     uint8_t  power_on_boot;      /* was _pad2[0]: 1=arm output at boot, 0=NO default.
                                   * Reuses a pad byte so struct size/CRC are unchanged
                                   * and existing saved settings still load (read as 0). */
-    uint8_t  start_locked;       /* was _pad2: 1=boot into locked mode (hold SELECT to unlock) */
+    uint8_t  start_locked;       /* was _pad2: 1=boot into locked mode (hold - and + to unlock) */
     /* Protection thresholds */
     uint16_t ocp_ma;             /* Over-current limit in mA, default 5500 */
     uint16_t ovp_mv;             /* Over-voltage limit in mV, default 55000 */
@@ -111,6 +111,8 @@ enum {
     MI_LOAD_DEFAULT     = 700,
     MI_SAVE_REBOOT      = 701,
     MI_VERSION          = 703,  /* read-only: shows FW + HW version */
+    MI_CLEAR_PRESETS    = 704,  /* erase all presets (behind a confirm) */
+    MI_LOCK_NOW         = 705,  /* lock the keys (same as the - and + chord) */
 };
 
 #define MI_NO_FLASH 0xFF  /* system actions have no flash field */
@@ -125,7 +127,7 @@ typedef struct {
 typedef struct {
     const char *title;
     const uint16_t *items;  /* array of MI_ identifiers */
-    uint8_t count;          /* number of items (excluding implicit "Back") */
+    uint8_t count;          /* number of items */
 } MenuGroup;
 
 /* ---- Public API ---- */
@@ -160,12 +162,14 @@ uint8_t  Settings_GetBool(uint8_t fi);
 uint32_t Settings_GetLastVoltage(void);
 uint32_t Settings_GetLastCurrent(void);
 void     Settings_SaveLastSettings(uint32_t mv, uint32_t ma);
+void     Settings_SetLastDeferred(uint32_t mv, uint32_t ma);   /* coalesced, no write in caller context */
 
 /* Preset accessors */
 Preset_t* Settings_GetPreset(uint8_t index);
 uint8_t  Settings_PresetIsEmpty(uint8_t index);
 void     Settings_PresetSet(uint8_t index, uint32_t mv, uint32_t ma, const char *name);
 void     Settings_PresetDelete(uint8_t index);
+void     Settings_PresetsClear(void);
 
 /* Numeric settings accessors */
 uint16_t Settings_GetOcpMa(void);
@@ -181,6 +185,8 @@ int16_t  Settings_GetCalVOffsetUv(void);
 int16_t  Settings_GetCalIOffsetUa(void);
 void     Settings_SetNumeric(uint16_t mi, int32_t delta);
 uint32_t Settings_GetNumericValue(uint16_t mi);
+int32_t  Settings_NumericStep(uint16_t mi, int32_t v, int32_t delta);  /* pure: stepped + clamped value */
+void     Settings_SetNumericValue(uint16_t mi, int32_t v);             /* store + deferred save */
 
 /* Menu data (defined in menu_settings.c) */
 extern const MI_Entry   g_mi_table[];
@@ -191,6 +197,7 @@ extern const uint8_t    g_menu_group_count;
 /* Menu helpers */
 const MI_Entry* Menu_FindMI(uint16_t mi);
 const char*     Menu_GetValueStr(uint16_t mi);
+const char*     Menu_FormatNumeric(uint16_t mi, int32_t v);  /* value string for a numeric item */
 void            Menu_ToggleBool(uint16_t mi);
 void            Menu_AdjustNumeric(uint16_t mi, int8_t direction); /* +1 or -1 */
 uint8_t         Menu_IsNumeric(uint16_t mi);  /* returns 1 for numeric items */
