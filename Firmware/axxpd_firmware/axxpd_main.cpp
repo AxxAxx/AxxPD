@@ -573,6 +573,51 @@ extern "C" void axxpd_ensure_contract_flag(void) {
     }
 }
 
+// Front-panel request for a programmable supply: always asks for an APDO of
+// the given kind (PPS, or EPR AVS when avs != 0) that covers mv — never a
+// Fixed PDO, even when one has the same voltage ("APDO-sticky"), so stepping
+// 0.1 V through 9.0 V does not hop between a Fixed and a PPS contract.
+// suppress_ms is the software-protection window for this transition: short
+// (~200 ms) for a small step inside the APDO in use, 1000 ms otherwise. It goes
+// through the same bounded, skip-if-redundant path as every other request, and
+// trigger_variant() bumps the DPM trigger sequence, so the unrequested-voltage
+// safety net (axxpd_unexpected_contract_change) sees it as a user request.
+// ma = 0 asks for the APDO maximum. pos != 0 pins one APDO by its position
+// (a PDO-list pick; one-shot, the DPM then keeps it by kind + voltage), pos = 0
+// takes the first APDO of that kind that covers mv.
+static uint32_t s_apdo_mv = 0, s_apdo_ma = 0;
+static uint8_t  s_apdo_avs = 0;
+
+extern "C" void axxpd_request_apdo(uint8_t avs, uint8_t pos, uint32_t mv, uint32_t ma, uint32_t suppress_ms) {
+    if (!s_dpm || !s_port_ptr) return;
+    axxpd_prepare_transition(mv, 0, suppress_ms);
+    s_opc_pending   = 1;
+    s_opc_target_mv = mv;
+    s_opc_arm_rdo   = s_port_ptr->rdo_contracted;
+    s_opc_arm_match = contract_at_mv(mv) ? 1 : 0;
+    s_apdo_mv = mv; s_apdo_ma = ma; s_apdo_avs = avs;
+    if (s_port_ptr->rdo_contracted != 0)
+        s_port_ptr->pe_flags.set(pd::PE_FLAG::HAS_EXPLICIT_CONTRACT);
+    if (pos != 0)
+        s_dpm->trigger_by_position(pos, mv, ma);
+    else
+        s_dpm->trigger_variant(avs ? pd::PDO_VARIANT::APDO_EPR_AVS
+                                   : pd::PDO_VARIANT::APDO_PPS, mv, ma);
+}
+
+// True once the contract shows the last axxpd_request_apdo(): same APDO kind,
+// its voltage, and its current when one was given. The live-step sender waits
+// for this (with its own timeout) before it sends the next value.
+extern "C" uint8_t axxpd_request_done(void) {
+    if (axxpd_get_active_pdo_index() == 0) return 0;
+    if ((s_apdo_avs ? axxpd_is_avs_active() : axxpd_is_pps_active()) == 0) return 0;
+    uint32_t mv = static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+    uint32_t ma = static_cast<uint32_t>(axxpd_get_negotiated_a() * 1000.0f + 0.5f);
+    if (mv + 20U < s_apdo_mv || mv > s_apdo_mv + 20U) return 0;
+    if (s_apdo_ma != 0 && (ma + 25U < s_apdo_ma || ma > s_apdo_ma + 25U)) return 0;
+    return 1;
+}
+
 extern "C" uint8_t axxpd_is_opc_done(void) {
     if (!s_opc_pending) return 1;
     // A "fresh" contract is one distinct from the one present when the request

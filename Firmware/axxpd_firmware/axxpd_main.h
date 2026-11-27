@@ -69,6 +69,21 @@ void     axxpd_ensure_contract_flag(void);
 /* Operation complete — for *OPC? / *WAI */
 uint8_t  axxpd_is_opc_done(void);
 
+/* Front panel (ui.c) live stepping — see axxpd_main.cpp / cli.cpp.
+ * axxpd_request_apdo: request mv as a PPS (avs = 0) or EPR AVS (avs != 0)
+ *   APDO, never a Fixed PDO; pos != 0 pins the APDO at that position;
+ *   suppress_ms = protection window for the step.
+ * axxpd_request_done: the contract shows that request (kind, mV, mA).
+ * axxpd_set_cc_limit: current limit — PPS/AVS operating current is sent with
+ *   the request; this arms the INA228 OCP at min(user OCP, 1.15 * ma) on any
+ *   contract type. Cleared by the next power request; 0 = none.
+ * axxpd_ocp_rearm: re-arm the INA228 OCP after the user OCP setting changed. */
+void     axxpd_request_apdo(uint8_t avs, uint8_t pos, uint32_t mv, uint32_t ma, uint32_t suppress_ms);
+uint8_t  axxpd_request_done(void);
+void     axxpd_set_cc_limit(uint32_t ma);
+uint32_t axxpd_get_cc_limit(void);
+void     axxpd_ocp_rearm(void);
+
 #ifdef __cplusplus
 }
 #endif

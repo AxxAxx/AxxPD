@@ -634,6 +634,8 @@ static void last_save_flush() {
 // -----------------------------------------------------------------------------
 static uint32_t s_cc_ocp_ma   = 0;      // PPS CC override incl. margin, 0 = none
 static bool     s_cc_ocp_seen = false;  // the PPS contract has landed since arming
+static uint32_t s_cc_user_ma  = 0;      // the limit as given (no margin), 0 = none
+static bool     s_cc_sticky   = false;  // front-panel limit: kept on any contract type
 
 static void ocp_rearm() {
     uint32_t ma = Settings_GetOcpMa();
@@ -645,6 +647,8 @@ static void ocp_rearm() {
 static void ocp_set_cc(uint32_t cc_ma) {
     s_cc_ocp_ma   = cc_ma ? (cc_ma * 115U) / 100U : 0U;
     s_cc_ocp_seen = false;
+    s_cc_user_ma  = cc_ma;
+    s_cc_sticky   = false;
     ocp_rearm();
 }
 
@@ -652,10 +656,24 @@ void cli_on_power_request() {
     if (s_cc_ocp_ma != 0) ocp_set_cc(0);   // only touch the INA228 when needed
 }
 
+// Front-panel current limit (SET I / "LIM"). Same arming as setpps V I —
+// min(user OCP, 1.15 * ma) — but it is not dropped when the contract is not
+// PPS: on a Fixed contract it is the OCP trip limit. Like the setpps override
+// it ends with the next power request (cli_on_power_request); the UI re-applies
+// it after its own requests. ma = 0 clears it.
+extern "C" void axxpd_set_cc_limit(uint32_t ma) {
+    if (ma == 0 && s_cc_ocp_ma == 0) return;
+    ocp_set_cc(ma);
+    s_cc_sticky = (ma != 0);
+}
+extern "C" uint32_t axxpd_get_cc_limit(void) { return s_cc_user_ma; }
+// Re-arm the INA228 OCP from the stored user limit (min with any CC limit).
+extern "C" void axxpd_ocp_rearm(void) { ocp_rearm(); }
+
 // Called from cli_poll(): drop the CC override once the contract has left PPS
 // (UI request, hard reset, renegotiation by the source, ...).
 static void ocp_cc_track() {
-    if (s_cc_ocp_ma == 0) return;
+    if (s_cc_ocp_ma == 0 || s_cc_sticky) return;
     if (axxpd_is_pps_active()) { s_cc_ocp_seen = true; return; }
     if (s_cc_ocp_seen) ocp_set_cc(0);
 }
