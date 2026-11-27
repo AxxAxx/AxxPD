@@ -1478,6 +1478,12 @@ bool PE::is_in_epr_mode() const {
     return port.pe_flags.test(PE_FLAG::IN_EPR_MODE);
 }
 
+// [AxxPD] rdo_contracted is updated at Accept, before the source has moved
+// VBUS; PE_SNK_Ready is entered only after PS_RDY.
+bool PE::is_ready() const {
+    return get_state_id() == PE_SNK_Ready;
+}
+
 
 auto PE::is_in_spr_contract() const -> bool {
     const RDO_ANY rdo{port.rdo_contracted};

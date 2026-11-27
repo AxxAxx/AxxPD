@@ -411,6 +411,11 @@ extern "C" void axxpd_transition_suppress(uint32_t ms) {
     static bool     s_any = false;
     static uint32_t s_chain_t0 = 0;
     static uint32_t s_end = 0;
+    // Short windows (a small live PPS/AVS step from the front panel, <= 250 ms)
+    // do not count toward the chain: a held ramp gets the same short window on
+    // every step, from the first to the last, and protection is live between
+    // them. Only the long transition windows are chained and capped.
+    if (ms <= 250U) { Fault_SuppressFor(ms); return; }
     uint32_t now = HAL_GetTick();
     // [FIX 2026-11-27] P4: s_end can only lie in the future by at most one
     // chain (SUP_CHAIN_MAX_MS). Anything else is the past, however old — the
@@ -624,11 +629,37 @@ extern "C" void axxpd_request_apdo(uint8_t avs, uint8_t pos, uint32_t mv, uint32
                                    : pd::PDO_VARIANT::APDO_PPS, mv, ma);
 }
 
+// The policy engine is back in Ready: the last request was answered and, if
+// accepted, the source has sent PS_RDY (rdo_contracted alone changes at
+// Accept, before VBUS has moved).
+extern "C" uint8_t axxpd_pd_ready(void) {
+    return (s_pe && s_pe->is_ready()) ? 1u : 0u;
+}
+
+// Make the stored DPM trigger ask for what the contract already is. The
+// trigger is sticky: it is re-evaluated on every Source_Capabilities. After a
+// request the source rejected, or a contract the source changed on its own,
+// it would still name the old target — and a later caps re-send would then
+// request that voltage again, possibly with the output on, as an "explained"
+// change. Called when the UI gives up on a request and when the output was
+// turned off for an unrequested voltage change. No-op without a contract or
+// when the trigger already matches (so no needless re-request).
+extern "C" void axxpd_repin_trigger(void) {
+    if (!s_dpm || !s_port_ptr || axxpd_get_active_pdo_index() == 0) return;
+    uint32_t mv  = static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+    uint32_t tgt = s_dpm->get_trigger_target_mv();      // 0 = unresolved by-position
+    if (mv < 3300U || (tgt + 50U >= mv && tgt <= mv + 50U)) return;
+    uint32_t ma = static_cast<uint32_t>(axxpd_get_negotiated_a() * 1000.0f + 0.5f);
+    if (axxpd_is_pps_active())      s_dpm->trigger_variant(pd::PDO_VARIANT::APDO_PPS, mv, ma);
+    else if (axxpd_is_avs_active()) s_dpm->trigger_variant(pd::PDO_VARIANT::APDO_EPR_AVS, mv, 0);
+    else                            s_dpm->trigger_variant(pd::PDO_VARIANT::FIXED, mv, 0);
+}
+
 // True once the contract shows the last axxpd_request_apdo(): same APDO kind,
 // its voltage, and its current when one was given. The live-step sender waits
 // for this (with its own timeout) before it sends the next value.
 extern "C" uint8_t axxpd_request_done(void) {
-    if (axxpd_get_active_pdo_index() == 0) return 0;
+    if (axxpd_get_active_pdo_index() == 0 || !axxpd_pd_ready()) return 0;
     if ((s_apdo_avs ? axxpd_is_avs_active() : axxpd_is_pps_active()) == 0) return 0;
     uint32_t mv = static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
     uint32_t ma = static_cast<uint32_t>(axxpd_get_negotiated_a() * 1000.0f + 0.5f);

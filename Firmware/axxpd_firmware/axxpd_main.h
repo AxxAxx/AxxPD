@@ -83,6 +83,11 @@ uint8_t  axxpd_request_done(void);
 void     axxpd_set_cc_limit(uint32_t ma);
 uint32_t axxpd_get_cc_limit(void);
 void     axxpd_ocp_rearm(void);
+/* axxpd_pd_ready: the PE is in Ready (last request answered, PS_RDY received).
+ * axxpd_repin_trigger: point the sticky DPM trigger at the present contract
+ *   (after a rejected request / an unrequested contract change). */
+uint8_t  axxpd_pd_ready(void);
+void     axxpd_repin_trigger(void);
 
 #ifdef __cplusplus
 }

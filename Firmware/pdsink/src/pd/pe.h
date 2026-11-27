@@ -65,6 +65,7 @@ public:
     void send_ext_msg(PD_EXT_MSGT::Type msgt);
 
     bool is_in_epr_mode() const;
+    bool is_ready() const;   // [AxxPD] in PE_SNK_Ready: no request / transition in progress
     bool is_in_spr_contract() const;
     bool is_in_pps_contract() const;
     bool is_epr_mode_available() const;
