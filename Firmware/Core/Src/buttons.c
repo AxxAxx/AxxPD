@@ -20,7 +20,8 @@
  *            (the release after a long press is swallowed)
  *   Extended mode (main UI only, Buttons_SetExtended): BTN_SEL_DOWN at the
  *   SELECT debounce-confirm, and the - and + chord (BTN_CHORD_BEGIN when the
- *   second key lands, BTN_CHORD_LOCK after 1 s of both held).
+ *   second key lands within the first key's initial 400 ms, BTN_CHORD_LOCK
+ *   after 1 s of both held).
  */
 
 #include "buttons.h"
@@ -108,7 +109,7 @@ static volatile uint8_t s_evt_tail = 0U;  /* next read  index (consumer) */
 static void evt_push(ButtonEvent_t ev)
 {
     uint8_t next = (s_evt_head + 1U) % EVT_BUF_SIZE;
-    if (next != s_evt_tail) {          /* drop oldest-unread if full */
+    if (next != s_evt_tail) {          /* full: the NEW event is dropped */
         s_evt_buf[s_evt_head] = ev;
         s_evt_head = next;
     }
@@ -188,14 +189,25 @@ void Buttons_Tick(void)
                 b->hold_ticks = 0U;
                 b->rel_ticks  = 0U;
                 b->muted      = 0U;
-                if (ext && i < 2U && BTN_IS_DOWN(&s_btns[1U - i])) {
-                    /* - and + chord: the other key is already down. Suppress
-                     * this key's press, stop both repeats, report the chord. */
+                BtnCtx_t *o = &s_btns[(i < 2U) ? (1U - i) : i];
+                if (ext && i < 2U && BTN_IS_DOWN(o) && o->rel_ticks == 0U) {
+                    /* The other one of - and + is firmly down (not in its
+                     * release debounce: a fast - then + rollover is two
+                     * presses, not a chord). This key's press is suppressed
+                     * and it never repeats.
+                     * Only while the other key is still in its INITIAL press
+                     * (it has not auto-repeated yet, < 400 ms) is this the
+                     * lock chord: stop its repeats too and report it, so the
+                     * UI can undo that key's single step. A key that is
+                     * already repeating (a ramp in progress) just carries on:
+                     * brushing the other key must not undo or lock anything. */
                     b->muted = 1U;
-                    s_btns[1U - i].muted = 1U;
-                    s_chord = 1U;
-                    s_chord_ticks = 0U;
-                    evt_push(BTN_CHORD_BEGIN);
+                    if (o->state == ST_PRESSED && !o->muted) {
+                        o->muted = 1U;
+                        s_chord = 1U;
+                        s_chord_ticks = 0U;
+                        evt_push(BTN_CHORD_BEGIN);
+                    }
                 } else if (b->press_on_confirm) {
                     evt_push(b->ev_press);
                 } else if (ext && i == 2U) {
@@ -247,7 +259,10 @@ void Buttons_Tick(void)
                 }
             } else {
                 b->rel_ticks = 0U;
-                b->hold_ticks++;  /* keep counting so MAX_HOLD_TICKS can actually stop repeats */
+                /* keep counting so MAX_HOLD_TICKS can actually stop repeats —
+                 * saturating: a wrap (after 327 s) would restart a stuck
+                 * key's repeats */
+                if (b->hold_ticks < 0xFFFFU) b->hold_ticks++;
                 if (b->ev_repeat != BTN_NONE && b->hold_ticks < MAX_HOLD_TICKS) {
                     /* Auto-repeat mode (INC/DEC), stop after MAX_HOLD_TICKS */
                     if (++b->ticks >= rep_ival) {
@@ -276,6 +291,11 @@ void Buttons_Tick(void)
 void Buttons_SetExtended(uint8_t on)
 {
     s_ext = on ? 1U : 0U;
+}
+
+uint8_t Buttons_SelDown(void)
+{
+    return (uint8_t)BTN_IS_DOWN(&s_btns[2]);
 }
 
 uint8_t Buttons_AnyDown(void)
