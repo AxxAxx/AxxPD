@@ -15,8 +15,12 @@
  * INC/DEC are physically swapped (INC button = DEC action and vice versa).
  *
  * Event types:
- *   INC/DEC/SEL: press event after 20ms debounce, repeat while held (INC/DEC)
- *   PWR: short press on release (<600ms), long press at 600ms threshold
+ *   INC/DEC: press event after debounce, repeat while held
+ *   SEL/PWR: short press on release (<600ms), long press at 600ms threshold
+ *            (the release after a long press is swallowed)
+ *   Extended mode (main UI only, Buttons_SetExtended): BTN_SEL_DOWN at the
+ *   SELECT debounce-confirm, and the - and + chord (BTN_CHORD_BEGIN when the
+ *   second key lands, BTN_CHORD_LOCK after 1 s of both held).
  */
 
 #include "buttons.h"
@@ -37,6 +41,10 @@
 #define REPEAT_INIT_TICKS     60U   /* 300ms — hold delay before first auto-repeat (INC/DEC) */
 #define REPEAT_INTERVAL_TICKS 16U   /* 80ms  — interval between subsequent repeats */
 #define MAX_HOLD_TICKS        2000U /* 10s   — stop repeats after 10s (stuck button protection) */
+/* Extended (main UI) mode — see Buttons_SetExtended() */
+#define REPEAT_INIT_TICKS_EXT     80U   /* 400ms */
+#define REPEAT_INTERVAL_TICKS_EXT 25U   /* 125ms (8 Hz) */
+#define CHORD_LOCK_TICKS          200U  /* 1s of - and + both held */
 
 /* -------------------------------------------------------------------------
  * Per-button state machine
@@ -70,9 +78,18 @@ typedef struct {
     uint8_t         press_on_confirm; /* 1: fire ev_press immediately at debounce (INC/DEC)
                                        * 0: fire ev_press on release only (PWR/SEL) — allows
                                        *    distinguishing short vs long press */
+    uint8_t         muted;          /* part of a -/+ chord: no repeats until released */
 } BtnCtx_t;
 
 static BtnCtx_t s_btns[4];
+
+/* Extended mode + chord tracking. s_ext is written from thread context before
+ * the events matter; the chord state only from Buttons_Tick(). */
+static volatile uint8_t s_ext = 0U;
+static uint8_t  s_chord = 0U;        /* 0 idle, 1 both down (timing), 2 lock fired */
+static uint16_t s_chord_ticks = 0U;
+
+#define BTN_IS_DOWN(b) ((b)->state == ST_PRESSED || (b)->state == ST_LONG_FIRED)
 
 /* -------------------------------------------------------------------------
  * Event ring buffer
@@ -141,6 +158,10 @@ void Buttons_Init(void)
  */
 void Buttons_Tick(void)
 {
+    const uint8_t  ext = s_ext;
+    const uint16_t rep_init = ext ? REPEAT_INIT_TICKS_EXT : REPEAT_INIT_TICKS;
+    const uint16_t rep_ival = ext ? REPEAT_INTERVAL_TICKS_EXT : REPEAT_INTERVAL_TICKS;
+
     for (uint8_t i = 0U; i < 4U; i++) {
         BtnCtx_t *b = &s_btns[i];
         uint8_t high = (HAL_GPIO_ReadPin(b->port, b->pin) == GPIO_PIN_SET);
@@ -166,8 +187,19 @@ void Buttons_Tick(void)
                 b->state = ST_PRESSED;
                 b->hold_ticks = 0U;
                 b->rel_ticks  = 0U;
-                if (b->press_on_confirm) {
+                b->muted      = 0U;
+                if (ext && i < 2U && BTN_IS_DOWN(&s_btns[1U - i])) {
+                    /* - and + chord: the other key is already down. Suppress
+                     * this key's press, stop both repeats, report the chord. */
+                    b->muted = 1U;
+                    s_btns[1U - i].muted = 1U;
+                    s_chord = 1U;
+                    s_chord_ticks = 0U;
+                    evt_push(BTN_CHORD_BEGIN);
+                } else if (b->press_on_confirm) {
                     evt_push(b->ev_press);
+                } else if (ext && i == 2U) {
+                    evt_push(BTN_SEL_DOWN);
                 }
             }
             break;
@@ -196,9 +228,9 @@ void Buttons_Tick(void)
                     b->ticks = 0U;
                     b->rel_ticks = 0U;
                 } else if (b->ev_repeat != BTN_NONE &&
-                           b->hold_ticks >= REPEAT_INIT_TICKS) {
+                           b->hold_ticks >= rep_init) {
                     /* First repeat (INC/DEC held long enough) */
-                    evt_push(b->ev_repeat);
+                    if (!b->muted) evt_push(b->ev_repeat);
                     b->state = ST_LONG_FIRED;
                     b->ticks = 0U;
                     b->rel_ticks = 0U;
@@ -218,9 +250,9 @@ void Buttons_Tick(void)
                 b->hold_ticks++;  /* keep counting so MAX_HOLD_TICKS can actually stop repeats */
                 if (b->ev_repeat != BTN_NONE && b->hold_ticks < MAX_HOLD_TICKS) {
                     /* Auto-repeat mode (INC/DEC), stop after MAX_HOLD_TICKS */
-                    if (++b->ticks >= REPEAT_INTERVAL_TICKS) {
+                    if (++b->ticks >= rep_ival) {
                         b->ticks = 0U;
-                        evt_push(b->ev_repeat);
+                        if (!b->muted) evt_push(b->ev_repeat);
                     }
                 }
                 /* PWR long: just wait for release, no repeat */
@@ -228,6 +260,30 @@ void Buttons_Tick(void)
             break;
         }
     }
+
+    /* Chord timer: - and + both still down for 1 s -> one BTN_CHORD_LOCK.
+     * Ends (re-arms) as soon as either key is released. */
+    if (s_chord != 0U) {
+        if (!BTN_IS_DOWN(&s_btns[0]) || !BTN_IS_DOWN(&s_btns[1])) {
+            s_chord = 0U;
+        } else if (s_chord == 1U && ++s_chord_ticks >= CHORD_LOCK_TICKS) {
+            s_chord = 2U;
+            evt_push(BTN_CHORD_LOCK);
+        }
+    }
+}
+
+void Buttons_SetExtended(uint8_t on)
+{
+    s_ext = on ? 1U : 0U;
+}
+
+uint8_t Buttons_AnyDown(void)
+{
+    for (uint8_t i = 0U; i < 4U; i++) {
+        if (BTN_IS_DOWN(&s_btns[i])) return 1U;
+    }
+    return 0U;
 }
 
 void Buttons_Update(void)
