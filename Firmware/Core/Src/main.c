@@ -295,7 +295,7 @@ static uint32_t vlost_since = 0U;
 static float    swovp_ref   = 0.0f;
 /* [FIX 2026-11-27] P6: OPP confirm counter (consecutive raw samples). */
 static uint8_t  opp_over_n  = 0U;
-#define OPP_CONFIRM_SAMPLES      3U       /* x INA228_SAMPLE_PERIOD_MS = 30 ms */
+#define OPP_CONFIRM_SAMPLES      8U       /* x INA228_SAMPLE_PERIOD_MS = 80 ms (matches the old 8-sample average) */
 /* [FIX 2026-11-27] P1: set around an Output_Disable() that must not store the
  * present contract as the "last V/I" boot-restore value. */
 static uint8_t  s_skip_last_save = 0U;

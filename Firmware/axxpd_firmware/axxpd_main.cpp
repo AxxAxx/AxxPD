@@ -475,12 +475,31 @@ extern "C" uint32_t axxpd_unexpected_contract_change(void) {
     } else if (s_req_recent && (uint32_t)(now - s_req_tick) > REQ_WINDOW_MS) {
         s_req_recent = false;
     }
-    uint32_t mv = (s_port_ptr->rdo_contracted != 0)
-        ? static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f) : 0U;
+    /* [FIX 2026-11-27 review I1/M1] Evaluate on an RDO change, not on every
+     * decode change. Between Evaluate_Capability (source_caps replaced) and
+     * Accept (rdo_contracted updated) the OLD RDO is decoded against the NEW
+     * caps: the result is 0 (position past the new list) or a wrong voltage.
+     * Treating that transient as real either reset the tracker (a later 5 V
+     * fallback then looked like a "first contract" and was missed) or turned
+     * the output off for nothing. Now: a 0 decode with a live RDO is ignored
+     * without touching the tracker, and a decode change under an UNCHANGED
+     * RDO must persist for 1 s (the Accept normally lands within ~30 ms). */
+    static uint32_t s_last_rdo = 0, s_diff_since = 0;
+    uint32_t rdo = s_port_ptr->rdo_contracted;
+    if (rdo == 0) { s_last_mv = 0; s_last_rdo = 0; s_diff_since = 0; return 0; }
+    uint32_t mv = static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+    if (mv == 0) return 0;                       /* transient decode — skip */
+    if (rdo == s_last_rdo) {
+        if (mv == s_last_mv) { s_diff_since = 0; return 0; }
+        if (s_diff_since == 0) { s_diff_since = now ? now : 1U; return 0; }
+        if ((uint32_t)(now - s_diff_since) < 1000U) return 0;
+    }
+    s_last_rdo = rdo;
+    s_diff_since = 0;
     if (mv == s_last_mv) return 0;
     uint32_t prev = s_last_mv;
     s_last_mv = mv;
-    if (mv == 0 || prev == 0 || s_req_recent) return 0;
+    if (prev == 0 || s_req_recent) return 0;
     uint32_t tgt = s_dpm->get_trigger_target_mv();   // 0 = unresolved by-position
     if (tgt != 0 && mv + 100U >= tgt && mv <= tgt + 100U) return 0;
     return mv;

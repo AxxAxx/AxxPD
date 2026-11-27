@@ -3816,6 +3816,14 @@ void cli_poll() {
                 // all retries stop. 'epr' / setpdo 8+ start a fresh attempt.
                 user_wants_epr = false;
                 s_port->dpm_requests.clear(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+                /* [FIX 2026-11-27] M4: a 'setpdo 8+' that never reached EPR
+                 * leaves an unresolved by-position trigger; a later EPR entry
+                 * would then jump to that EPR PDO unasked. Pin the trigger to
+                 * the contract we actually have (redundant re-request). */
+                if (s_dpm && s_dpm->get_trigger_target_mv() == 0U) {
+                    uint32_t cur = (uint32_t)(axxpd_get_negotiated_v() * 1000.0f + 0.5f);
+                    s_dpm->trigger_any(cur >= 3300U ? cur : 5000U, 0);
+                }
                 if (events_enabled) out("#EVT EPR_FAILED\r\n");
             }
         } else {
