@@ -445,21 +445,37 @@ static int split_path(char* path, char* parts[6], bool* is_query) {
 // unit scaled by `base_scale` (e.g. 1000 if we want millivolts and input is V).
 // Sets *out_scaled = value in the requested scale (mV or mA).
 // Accepts: "28", "28.0", "28V", "0.5V", "500mV", "3A", "1500mA".
+// [FIX 2026-11-27] C5: plain decimal only. strtof() on its own also took hex
+// ("0x10" = 16), exponents ("1e1"), "inf"/"nan", and anything after the unit
+// letter was ignored ("5Volts"). The number is now checked to be
+// [+]digits[.digits] and nothing may follow the unit.
+// [FIX 2026-11-27] C1: bare_milli_above > 0 makes a BARE number (no unit)
+// larger than that many base units read as milli-units — for settings whose
+// query answers in mV/mA (:CONF:OCP? -> 3000, so ":CONF:OCP 3000" = 3 A).
 static bool parse_numeric_unit(const char* s, char base_letter /*'V' or 'A'*/,
-                                uint32_t* out_milli) {
+                                uint32_t* out_milli, float bare_milli_above = 0.0f) {
     if (!s || !*s) return false;
-    char* end = nullptr;
-    float val = strtof(s, &end);
-    if (end == s) return false;
+    const char* p = s;
+    if (*p == '+') p++;
+    bool digits = false, dot = false;
+    for (;; p++) {
+        if (*p >= '0' && *p <= '9') digits = true;
+        else if (*p == '.' && !dot) dot = true;
+        else break;
+    }
+    if (!digits) return false;
+    float val = strtof(s, nullptr);
+    const char* end = p;
     while (*end == ' ' || *end == '\t') end++;
     float scale = 1000.0f;  // default: treat bare number as base unit (V or A) -> mV / mA
     if (*end) {
-        // Optional 'm' prefix then unit letter
+        // Optional 'm' prefix then unit letter, then end of token
         bool milli = false;
         if (*end == 'm' || *end == 'M') { milli = true; end++; }
-        char U = to_upper(*end);
-        if (U != 0 && U != base_letter) return false;
+        if (to_upper(*end) != base_letter || end[1] != 0) return false;
         if (milli) scale = 1.0f;
+    } else if (bare_milli_above > 0.0f && val > bare_milli_above) {
+        scale = 1.0f;
     }
     float scaled = val * scale;
     /* Inverted comparison so NaN/inf fail: "set nanV" parses to NaN via
@@ -468,6 +484,20 @@ static bool parse_numeric_unit(const char* s, char base_letter /*'V' or 'A'*/,
      * uint32_t cast that was used directly as a voltage target. */
     if (!(scaled >= 0.0f && scaled <= 1e6f)) return false;
     *out_milli = static_cast<uint32_t>(scaled + 0.5f);
+    return true;
+}
+
+// [FIX 2026-11-27] C5: strict unsigned decimal integer (strtoul took "-1" as
+// 4294967295 and stopped silently at the first junk character).
+static bool parse_u32(const char* s, uint32_t* out) {
+    if (!s || !*s) return false;
+    uint32_t v = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return false;
+        if (v > 400000000U) return false;
+        v = v * 10U + static_cast<uint32_t>(*s - '0');
+    }
+    *out = v;
     return true;
 }
 
@@ -686,9 +716,10 @@ static const char* HELP_TEXT =
     "-- Mode ----------------------------------------------------------------\r\n"
     "  epr        enter EPR mode. Resets target to 5 V; use setpdo/setavs next.\r\n"
     "             Refused if the source does not advertise EPR.\r\n"
-    "  spr        leave EPR (PDO list shrinks back to 1-7)\r\n"
+    "  spr        cancel a pending EPR entry / auto-retry. Does NOT leave an\r\n"
+    "             active EPR session - that ends on replug or 'reboot'.\r\n"
     "  rst        renegotiate to 5 V PDO1 and clear any pending setpdo/EPR triggers.\r\n"
-    "             Stays in EPR if already entered; use 'spr' to leave EPR.\r\n"
+    "             Stays in EPR if already entered (replug or 'reboot' to leave).\r\n"
     "             (Not a UCPD Hard Reset - unplug the cable for a full link reset.)\r\n"
     "  trace on|off  diagnostic prints ([CC]/[RX]/[TX]/[UCPD] + PE state). Default OFF.\r\n"
     "  stream on|off [rate_hz]  CSV data streaming (default 20 Hz, e.g. 'stream on 100')\r\n"
@@ -735,7 +766,7 @@ static const char* HELP_TEXT =
     "  epr            # enter EPR           -- list expands to 9+ PDOs\r\n"
     "  setpdo 8       # 28 V EPR Fixed\r\n"
     "  setavs 24V     # 24 V EPR AVS\r\n"
-    "  rst            # renegotiate to 5 V (use 'spr' after if you want out of EPR)\r\n"
+    "  rst            # renegotiate to 5 V (stays in EPR; replug/reboot to leave)\r\n"
     "\r\n"
     "SCPI is also accepted (*IDN?, *RST, :SOUR:VOLT, :PD:CONTR?, etc.) - see\r\n"
     "the SCPI reference sheet for scripting.\r\n"
@@ -1474,6 +1505,9 @@ static void do_rst() {
 
 static void do_cls() { err_clear(); }
 
+static bool voltage_reachable(uint32_t mv, SourceMode mode,
+                              char* reason_buf, size_t reason_n);
+
 // :SOUR:VOLT <v> | :SOUR:VOLT?
 static void do_sour_volt(const char* arg, bool query) {
     if (query) {
@@ -1488,6 +1522,14 @@ static void do_sour_volt(const char* arg, bool query) {
     // last_voltage_mv, restored on next boot.
     if (v < PD_TARGET_MV_MIN || v > PD_TARGET_MV_MAX) {
         err_push(-222, "voltage out of range (3.3-48V)"); return;
+    }
+    // [FIX 2026-11-27] C4: same reachability check as 'set'. A voltage no
+    // advertised PDO provides used to fall back to 5 V silently AND be stored
+    // as the "last V" boot-restore value.
+    char why[96];
+    if (!voltage_reachable(v, source_mode, why, sizeof(why))) {
+        out(why); out("\r\n"); err_push(-222, "voltage not available from source");
+        return;
     }
     target_mv = v;
     apply_source_target();
@@ -1590,16 +1632,21 @@ static void do_meas_ener() {
 // do_protect_ocp() — set INA228 alert over-current threshold.
 // Persists via Settings (which clamps to 100..6000 mA) then arms the hardware
 // from the stored value, so the live comparator and :CONF:OCP? never disagree.
-static void do_protect_ocp(const char* arg) {
+// [FIX 2026-11-27] C1: also backs :CONF:OCP (scpi = true). There a bare
+// number above 6 is taken as mA to match the mA the query returns
+// (":CONF:OCP 500" = 0.5 A, ":CONF:OCP 3" = 3 A, ":CONF:OCP 3000" = 3 A); a
+// unit suffix always wins. Out-of-range values are rejected, never clamped.
+static void do_protect_ocp(const char* arg, bool scpi = false) {
     if (!arg || !*arg) { err_push(-109, "Missing parameter"); return; }
     uint32_t ma = 0;
-    if (!parse_numeric_unit(arg, 'A', &ma)) { err_push(-222, "bad current"); return; }
-    if (ma < 100U)  { err_push(-222, "OCP minimum is 0.1A"); return; }
-    if (ma > 6000U) { err_push(-222, "OCP maximum is 6A"); return; }
+    if (!parse_numeric_unit(arg, 'A', &ma, scpi ? 6.0f : 0.0f)) { err_push(-222, "bad current"); out("Error: bad current\r\n"); return; }
+    if (ma < 100U)  { err_push(-222, "OCP minimum is 0.1A"); out("Error: OCP range is 0.1-6 A\r\n"); return; }
+    if (ma > 6000U) { err_push(-222, "OCP maximum is 6A"); out("Error: OCP range is 0.1-6 A\r\n"); return; }
     int32_t diff = (int32_t)ma - (int32_t)Settings_GetOcpMa();
     int32_t steps = diff / 100;
     if (steps != 0) Settings_SetNumeric(MI_OCP_LIMIT, steps);
     ocp_rearm();   /* [FIX 2026-11-15] keeps an active PPS CC limit if tighter */
+    if (scpi) { out("OK\r\n"); return; }
     char b[32]; snprintf(b, sizeof(b), "OCP set to %.2fA\r\n",
                          (double)Settings_GetOcpMa() / 1000.0);
     out(b);
@@ -1610,16 +1657,19 @@ static void do_protect_ocp(const char* arg) {
 // arms the comparator from the stored value so the two can't desync. Without a
 // range check, "protect ovp 1000" would set a 1000 V trip and silently defeat
 // over-voltage protection entirely.
-static void do_protect_ovp(const char* arg) {
+// [FIX 2026-11-27] C1: also backs :CONF:OVP (scpi = true): a bare number
+// above 55 is taken as mV (":CONF:OVP 20000" = ":CONF:OVP 20" = 20 V).
+static void do_protect_ovp(const char* arg, bool scpi = false) {
     if (!arg || !*arg) { err_push(-109, "Missing parameter"); return; }
     uint32_t mv = 0;
-    if (!parse_numeric_unit(arg, 'V', &mv)) { err_push(-222, "bad voltage"); return; }
-    if (mv < 5000U)  { err_push(-222, "OVP minimum is 5V"); return; }
-    if (mv > 55000U) { err_push(-222, "OVP maximum is 55V"); return; }
+    if (!parse_numeric_unit(arg, 'V', &mv, scpi ? 55.0f : 0.0f)) { err_push(-222, "bad voltage"); out("Error: bad voltage\r\n"); return; }
+    if (mv < 5000U)  { err_push(-222, "OVP minimum is 5V"); out("Error: OVP range is 5-55 V\r\n"); return; }
+    if (mv > 55000U) { err_push(-222, "OVP maximum is 55V"); out("Error: OVP range is 5-55 V\r\n"); return; }
     int32_t diff = (int32_t)mv - (int32_t)Settings_GetOvpMv();
     int32_t steps = diff / 1000;
     if (steps != 0) Settings_SetNumeric(MI_OVP_LIMIT, steps);
     OVP_SetThreshold(Settings_GetOvpMv());
+    if (scpi) { out("OK\r\n"); return; }
     char b[32]; snprintf(b, sizeof(b), "OVP set to %luV\r\n",
                          (unsigned long)(Settings_GetOvpMv() / 1000));
     out(b);
@@ -1679,15 +1729,18 @@ static void do_seq_add(char* tok[], int nt) {
         // 2-arg form: seq add <V_with_unit> <dwell_ms>
         if (!parse_numeric_unit(tok[1], 'V', &mv)) { err_push(-222, "bad voltage"); return; }
         ma = 0;
-        dw = static_cast<uint32_t>(strtoul(tok[2], nullptr, 10));
+        if (!parse_u32(tok[2], &dw)) dw = 0;
     } else {
         // 3-arg form (legacy): seq add <mV> <mA> <dwell_ms>
-        mv = static_cast<uint32_t>(strtoul(tok[1], nullptr, 10));
-        ma = static_cast<uint32_t>(strtoul(tok[2], nullptr, 10));
-        dw = static_cast<uint32_t>(strtoul(tok[3], nullptr, 10));
+        // [FIX 2026-11-27] C5: strict integers ("-1" used to wrap to 4e9)
+        if (!parse_u32(tok[1], &mv) || !parse_u32(tok[2], &ma)) {
+            err_push(-222, "bad mV/mA (plain integers)"); out("Invalid step\r\n"); return;
+        }
+        if (!parse_u32(tok[3], &dw)) dw = 0;
     }
-    if (mv < 3300U || mv > 48000U) { err_push(-222, "voltage out of range (3.3-48V)"); return; }
-    if (dw == 0U) { err_push(-222, "dwell time must be > 0"); return; }
+    if (mv < 3300U || mv > 48000U) { err_push(-222, "voltage out of range (3.3-48V)"); out("Invalid voltage\r\n"); return; }
+    if (ma > PD_TARGET_MA_MAX) { err_push(-222, "current out of range (0-6A)"); out("Invalid current\r\n"); return; }
+    if (dw == 0U) { err_push(-222, "dwell time must be > 0"); out("Invalid dwell time\r\n"); return; }
     seq_steps[seq_count] = { mv, ma, dw };
     char b[40]; snprintf(b, sizeof(b), "Step %u added\r\n", (unsigned)(seq_count + 1));
     seq_count++;
@@ -1818,6 +1871,12 @@ static void do_pd_mode(const char* arg, bool query) {
         user_wants_epr = false;
         s_port->pe_flags.set(pd::PE_FLAG::EPR_AUTO_ENTER_DISABLED);
         s_port->dpm_requests.clear(pd::DPM_REQUEST_FLAG::EPR_MODE_ENTRY);
+        // [FIX 2026-11-27] C2: this cancels EPR entry / auto-retry only. The
+        // PD stack has no sink-initiated EPR_Mode Exit, so an EPR session
+        // that is already up stays up (the old help claimed it was left).
+        if (s_pe->is_in_epr_mode())
+            out("EPR entry/retry cancelled, but EPR mode stays active until "
+                "the cable is replugged or the unit reboots\r\n");
     } else {
         err_push(-224, "Illegal parameter value");
     }
@@ -2660,7 +2719,7 @@ static bool try_shortcut(char* line) {
     if (match1(cmd, "BUZZSWEEP")) {
         /* [FIX 2026-11-15] blocks the main loop for seconds — refuse with output live. */
         if (g_output_enabled) { out("refused: turn output OFF first\r\n"); return true; }
-        out("buzzer sweep 800-5000 Hz...\r\n");
+        out("buzzer sweep 700-1500 Hz...\r\n");
         Buzzer_FreqSweep();
         out("done\r\n");
         return true;
@@ -2706,6 +2765,12 @@ static bool try_shortcut(char* line) {
         uint32_t mv = 0;
         if (!parse_numeric_unit(tok[1], 'V', &mv) || mv == 0) { err_push(-222, "bad voltage"); out("Invalid voltage\r\n"); return true; }
         if (mv > PD_TARGET_MV_MAX) { err_push(-222, "voltage out of range (max 48V)"); out("Invalid voltage\r\n"); return true; }
+        // [FIX 2026-11-27] C5: a bad current is an error for the whole command
+        // ("set 28 99" used to drop the 99 and request 28 V at PDO max).
+        uint32_t set_ma = 0;
+        if (nt >= 3 && (!parse_numeric_unit(tok[2], 'A', &set_ma) || set_ma > PD_TARGET_MA_MAX)) {
+            err_push(-222, "current out of range (0-6A)"); out("Invalid current\r\n"); return true;
+        }
 
         // Auto-enter EPR if the requested voltage is in the EPR range and
         // we're not already there. SPR caps only show up to 20-21 V, so a
@@ -2715,8 +2780,7 @@ static bool try_shortcut(char* line) {
                                ((s_port->source_caps[0] >> 23) & 1);
         if (mv > 21000 && src_epr_capable && !s_pe->is_in_epr_mode()) {
             target_mv = mv;
-            target_ma = 0;
-            if (nt >= 3) { uint32_t a; if (parse_numeric_unit(tok[2], 'A', &a) && a <= PD_TARGET_MA_MAX) target_ma = a; }
+            target_ma = set_ma;
             // source_mode left at whatever the user picked; AUTO by default.
             cli_transition(target_mv, 0, 2000U);   // EPR entry + jump
             s_dpm->trigger_any(target_mv, target_ma);  // pre-arm for after entry
@@ -2735,8 +2799,8 @@ static bool try_shortcut(char* line) {
             out(why); out("\r\n"); err_push(-222, "voltage out of range");
             return true;
         }
+        if (nt >= 3) target_ma = set_ma;   // applied by do_sour_volt (one request)
         do_sour_volt(tok[1], false);
-        if (nt >= 3) do_sour_curr(tok[2], false);
         return true;
     }
 
@@ -2748,7 +2812,7 @@ static bool try_shortcut(char* line) {
         if (nt < 2) { err_push(-109, "usage: setpdo N"); out("Usage: setpdo <N> (1-11)\r\n"); return true; }
         char* endp = nullptr;
         unsigned long nl = strtoul(tok[1], &endp, 10);
-        if (endp == tok[1] || nl == 0 || nl > 11) {
+        if (endp == tok[1] || *endp != 0 || nl == 0 || nl > 11) {
             err_push(-222, "PDO position out of range (1..11)");
             out("Invalid PDO index (1-11)\r\n");
             return true;
@@ -2774,6 +2838,7 @@ static bool try_shortcut(char* line) {
         if (want_epr_slot) {
             if (!src_epr_capable) {
                 err_push(-221, "source does not advertise EPR capability");
+                out("EPR slot: source does not advertise EPR\r\n");   // [FIX 2026-11-27] C3
                 return true;
             }
             // If we're already in EPR mode, the full 11-PDO cap set is live.
@@ -2808,13 +2873,21 @@ static bool try_shortcut(char* line) {
         }
 
         // SPR slot (1..7): validate it's advertised + is Fixed.
-        if (n > s_port->source_caps.size()) {
+        // [FIX 2026-11-27] C3: every refusal prints a line (they were silent,
+        // error queue only), and an all-zero slot — the padding below the EPR
+        // block when in EPR mode — is "not advertised", not a Fixed PDO.
+        char eb[72];
+        if (n > s_port->source_caps.size() || s_port->source_caps[n - 1] == 0) {
+            snprintf(eb, sizeof(eb), "PDO %u not advertised by source - see 'list'\r\n", (unsigned)n);
+            out(eb);
             err_push(-222, "position not advertised by source");
             return true;
         }
         uint32_t pdo = s_port->source_caps[n - 1];
         unsigned type = (pdo >> 30) & 0x3;
         if (type != 0) {
+            snprintf(eb, sizeof(eb), "PDO %u is not Fixed - use setpps / setavs\r\n", (unsigned)n);
+            out(eb);
             err_push(-221, "PDO is not Fixed - use setpps / setavs instead");
             return true;
         }
@@ -2861,7 +2934,9 @@ static bool try_shortcut(char* line) {
                 err_push(-222, "PPS current out of range");
                 return true;
             }
-            target_mv = mv; target_ma = ma; source_mode = SourceMode::PPS;
+            // [FIX 2026-11-27] C4: setpps/setavs no longer change the 'mode'
+            // filter (it stayed stuck on PPS/AVS, so a later 'set 20V' failed).
+            target_mv = mv; target_ma = ma;
             cli_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
             s_dpm->trigger_variant(pd::PDO_VARIANT::APDO_PPS, mv, ma);
             // If user specified a CC current limit, set INA228 OCP to enforce
@@ -2925,7 +3000,7 @@ static bool try_shortcut(char* line) {
             }
             if (!have_avs) { best_min = vmin; best_max = vmax; have_avs = true; }
             if (mv >= vmin && mv <= vmax) {
-                target_mv = mv; target_ma = 0; source_mode = SourceMode::AVS;
+                target_mv = mv; target_ma = 0;   // 'mode' filter untouched (C4)
                 cli_transition(mv, 0, 1000U);   // [FIX 2026-11-15]
                 s_dpm->trigger_variant(variant, mv, 0);
                 char b[64];
@@ -3254,19 +3329,8 @@ static void dispatch_one(char* line) {
                 char b[32]; snprintf(b, sizeof(b), "%u\r\n", (unsigned)Settings_GetOcpMa());
                 out(b);
             } else if (arg) {
-                uint32_t ma = 0;
-                if (parse_numeric_unit(arg, 'A', &ma)) {
-                    // Settings_SetNumeric uses delta steps of 100 mA and clamps
-                    // the result; arm the hardware from the stored value so the
-                    // live comparator matches :CONF:OCP?.
-                    int32_t diff = (int32_t)ma - (int32_t)Settings_GetOcpMa();
-                    int32_t steps = diff / 100;
-                    if (steps != 0) Settings_SetNumeric(MI_OCP_LIMIT, steps);
-                    ocp_rearm();   /* [FIX 2026-11-15] min(user, PPS CC) */
-                    out("OK\r\n");
-                } else {
-                    err_push(-222, "bad current value");
-                }
+                /* [FIX 2026-11-27] C1: range-checked, unit-aware (see do_protect_ocp) */
+                do_protect_ocp(arg, true);
             }
             return;
         }
@@ -3276,19 +3340,8 @@ static void dispatch_one(char* line) {
                 char b[32]; snprintf(b, sizeof(b), "%u\r\n", (unsigned)Settings_GetOvpMv());
                 out(b);
             } else if (arg) {
-                uint32_t mv = 0;
-                if (parse_numeric_unit(arg, 'V', &mv)) {
-                    // Settings_SetNumeric uses delta steps of 1000 mV and clamps
-                    // the result; arm the comparator from the stored value so the
-                    // live threshold matches :CONF:OVP?.
-                    int32_t diff = (int32_t)mv - (int32_t)Settings_GetOvpMv();
-                    int32_t steps = diff / 1000;
-                    if (steps != 0) Settings_SetNumeric(MI_OVP_LIMIT, steps);
-                    OVP_SetThreshold(Settings_GetOvpMv());
-                    out("OK\r\n");
-                } else {
-                    err_push(-222, "bad voltage value");
-                }
+                /* [FIX 2026-11-27] C1: range-checked, unit-aware (see do_protect_ovp) */
+                do_protect_ovp(arg, true);
             }
             return;
         }
