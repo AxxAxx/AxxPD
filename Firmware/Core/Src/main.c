@@ -1507,13 +1507,12 @@ int main(void)
       if (g_stream_enabled && (now - last_stream_ms) >= g_stream_interval_ms) {
           last_stream_ms = now;
           char sbuf[96];
-          /* Temperature conversion for display — protection logic stays in Celsius */
+          /* [FIX 2026-11-27] C8: the stream is always in Celsius. The
+           * Fahrenheit setting is a display preference for the LCD/CLI text;
+           * it used to convert the stream too, while the dashboard and the
+           * command reference label these two fields as degrees C. */
           float stream_tdie = g_ina_reading.die_temp_c;
           float stream_tntc = g_ntc_temp;
-          if (Settings_GetTempFahrenheit()) {
-              stream_tdie = stream_tdie * 9.0f / 5.0f + 32.0f;
-              stream_tntc = stream_tntc * 9.0f / 5.0f + 32.0f;
-          }
           snprintf(sbuf, sizeof(sbuf),
                    "#S %.3f,%.3f,%.3f,%.4f,%.4f,%.1f,%.1f,%u\r\n",
                    (double)g_ina_reading.voltage_v,
