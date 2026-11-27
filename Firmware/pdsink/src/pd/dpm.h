@@ -72,6 +72,15 @@ public:
     // clamped to profile limits (position has priority over the rest).
     void trigger_by_position(uint8_t position, uint32_t mv=0, uint32_t ma = 0);
 
+    // [AxxPD FIX 2026-11-27] P1: read-only view of the stored trigger, for the
+    // application's "unexpected contract change" check. trigger_seq counts
+    // trigger_*() calls (i.e. user/CLI requests); the target is 0 while a
+    // by-position trigger has not been resolved against the source caps yet.
+    uint32_t get_trigger_seq() const { return trigger_seq; }
+    uint32_t get_trigger_target_mv() const {
+        return (trigger_match_type == TRIGGER_MATCH_TYPE::BY_POSITION) ? 0 : trigger_mv;
+    }
+
 protected:
     Port& port;
 
@@ -79,6 +88,7 @@ protected:
     uint32_t trigger_ma{0};
     PDO_VARIANT trigger_pdo_variant{PDO_VARIANT::UNKNOWN};
     uint32_t trigger_position{0};
+    volatile uint32_t trigger_seq{0};
 
     enum class TRIGGER_MATCH_TYPE {
         USE_ANY,

@@ -277,7 +277,10 @@ extern "C" float axxpd_get_negotiated_a(void) {
             pd::RDO_PPS rdo_pps{rdo};
             return static_cast<float>(rdo_pps.operating_current * 50u) / 1000.0f;
         }
-        if (subtype == pd::PDO_AUGMENTED_SUBTYPE::EPR_AVS) {
+        /* [FIX 2026-11-27] P8: SPR AVS uses the same AVS RDO as EPR AVS
+         * (operating current in 50 mA units); it used to return 0. */
+        if (subtype == pd::PDO_AUGMENTED_SUBTYPE::EPR_AVS ||
+            subtype == pd::PDO_AUGMENTED_SUBTYPE::SPR_AVS) {
             pd::RDO_AVS rdo_avs{rdo};
             return static_cast<float>(rdo_avs.operating_current * 50u) / 1000.0f;
         }
@@ -312,17 +315,15 @@ extern "C" float axxpd_get_negotiated_v(void) {
             uint32_t mv = rdo_pps.output_voltage * 20u;
             return static_cast<float>(mv) / 1000.0f;
         }
-        if (subtype == pd::PDO_AUGMENTED_SUBTYPE::EPR_AVS) {
-            // EPR AVS RDO: output_voltage bits[20:9], 25 mV step
-            // (least 2 bits are 0 per spec, giving effective 100 mV resolution)
+        if (subtype == pd::PDO_AUGMENTED_SUBTYPE::EPR_AVS ||
+            subtype == pd::PDO_AUGMENTED_SUBTYPE::SPR_AVS) {
+            // AVS RDO (EPR and SPR AVS share it, PD 3.2 Table 6.26):
+            // output_voltage bits[20:9], 25 mV step (least 2 bits are 0 per
+            // spec, giving effective 100 mV resolution).
+            // [FIX 2026-11-27] P8: SPR AVS used to be guessed as 20/15 V from
+            // the APDO instead of read from the request.
             pd::RDO_AVS rdo_avs{rdo};
             uint32_t mv = rdo_avs.output_voltage * 25u;
-            return static_cast<float>(mv) / 1000.0f;
-        }
-        // SPR_AVS: no direct voltage in RDO — fall back to PDO max voltage
-        if (subtype == pd::PDO_AUGMENTED_SUBTYPE::SPR_AVS) {
-            pd::PDO_SPR_AVS pdo_avs{pdo};
-            uint32_t mv = (pdo_avs.max_current_20v > 0) ? 20000u : 15000u;
             return static_cast<float>(mv) / 1000.0f;
         }
     }
@@ -411,9 +412,16 @@ extern "C" void axxpd_transition_suppress(uint32_t ms) {
     static uint32_t s_chain_t0 = 0;
     static uint32_t s_end = 0;
     uint32_t now = HAL_GetTick();
-    if (!s_any || (int32_t)(now - s_end) >= (int32_t)SUP_MIN_LIVE_MS) {
+    // [FIX 2026-11-27] P4: s_end can only lie in the future by at most one
+    // chain (SUP_CHAIN_MAX_MS). Anything else is the past, however old — the
+    // previous signed compare read a window that ended > 2^31 ms (24.8 days)
+    // ago as "still running" and then refused every suppression request. A
+    // stale end is re-anchored to "live long enough" here.
+    bool window_open = (uint32_t)(s_end - now) <= SUP_CHAIN_MAX_MS && s_end != now;
+    if (!s_any || (!window_open && (uint32_t)(now - s_end) >= SUP_MIN_LIVE_MS)) {
         s_any = true;
         s_chain_t0 = now;                    // protection was live long enough
+        s_end = now;                         // re-anchor (stale or first use)
     }
     uint32_t used = now - s_chain_t0;
     if (used >= SUP_CHAIN_MAX_MS) return;
@@ -442,6 +450,40 @@ extern "C" void axxpd_prepare_transition(uint32_t mv, uint8_t pos, uint32_t ms) 
                          : contract_at_mv(mv);
     if (!redundant) axxpd_transition_suppress(ms);
     cli_on_power_request();
+}
+
+// [FIX 2026-11-27] P1 safety net. Call once per main-loop pass. Returns the
+// new contract voltage (mV) when the negotiated voltage has just changed and
+// nothing explains it, else 0. "Explained" means either
+//   - a power request (any DPM trigger_*() call: UI, CLI, seq, presets, boot,
+//     EPR entry re-arm) was issued within the last REQ_WINDOW_MS, or
+//   - the new voltage is the voltage the stored trigger asks for (a request
+//     that lands late, e.g. after a slow EPR entry).
+// Anything else is the source moving VBUS on its own — e.g. it re-sent
+// Source_Capabilities without the requested voltage and the stack fell back
+// to 5 V — and main.c turns the output off. Contract loss / first contract
+// (0 <-> X) are not reported here; main.c already handles contract loss.
+extern "C" uint32_t axxpd_unexpected_contract_change(void) {
+    static constexpr uint32_t REQ_WINDOW_MS = 5000U;
+    static uint32_t s_seq_seen = 0, s_req_tick = 0, s_last_mv = 0;
+    static bool     s_req_recent = false;
+    if (!s_dpm || !s_port_ptr) return 0;
+    uint32_t now = HAL_GetTick();
+    uint32_t seq = s_dpm->get_trigger_seq();
+    if (seq != s_seq_seen) {
+        s_seq_seen = seq; s_req_tick = now; s_req_recent = true;
+    } else if (s_req_recent && (uint32_t)(now - s_req_tick) > REQ_WINDOW_MS) {
+        s_req_recent = false;
+    }
+    uint32_t mv = (s_port_ptr->rdo_contracted != 0)
+        ? static_cast<uint32_t>(axxpd_get_negotiated_v() * 1000.0f + 0.5f) : 0U;
+    if (mv == s_last_mv) return 0;
+    uint32_t prev = s_last_mv;
+    s_last_mv = mv;
+    if (mv == 0 || prev == 0 || s_req_recent) return 0;
+    uint32_t tgt = s_dpm->get_trigger_target_mv();   // 0 = unresolved by-position
+    if (tgt != 0 && mv + 100U >= tgt && mv <= tgt + 100U) return 0;
+    return mv;
 }
 
 extern "C" void axxpd_request_voltage(uint32_t mv, uint32_t ma) {
@@ -565,6 +607,13 @@ extern "C" uint8_t axxpd_is_opc_done(void) {
 
 extern "C" void axxpd_request_pdo_position(uint8_t position) {
     if (!s_dpm) return;
+    /* [FIX 2026-11-27] P1/C3: an SPR slot that is not advertised (or is the
+     * zero padding below the EPR block) is refused instead of being stored as
+     * a sticky by-position trigger that falls back to 5 V now and may match
+     * some unrelated PDO in a later Source_Capabilities. */
+    if (position == 0 || (position < 8 && s_port_ptr &&
+        (position > s_port_ptr->source_caps.size() ||
+         s_port_ptr->source_caps[position - 1] == 0))) return;
     axxpd_prepare_transition(0, position, 2000U);   /* [FIX 2026-11-15] bounded, skip if redundant */
     s_opc_pending = 1;
     s_opc_target_mv = 0;

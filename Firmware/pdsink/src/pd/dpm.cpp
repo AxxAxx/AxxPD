@@ -195,6 +195,24 @@ auto DPM::get_request_data_object(const etl::ivector<uint32_t>& src_caps) -> etl
         uint32_t ma = trigger_ma ? trigger_ma : ma_limit;
         ma = etl::clamp<uint32_t>(ma, 0, ma_limit);
 
+        // [AxxPD FIX 2026-11-27] P1: a by-position trigger is one-shot. Once
+        // the position has been resolved against these caps, pin the stored
+        // trigger to that PDO's variant + voltage (Fixed: its exact mV;
+        // PPS/AVS: the mV being requested). If the source later re-sends
+        // different Source_Capabilities, the request is then re-evaluated by
+        // voltage instead of blindly re-using the slot number (which could
+        // hand a 12 V load 15 V with the output on). trigger_ma is kept as
+        // the caller gave it (0 = PDO max).
+        if (trigger_match_type == TRIGGER_MATCH_TYPE::BY_POSITION) {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            trigger_mv = mv;
+            trigger_pdo_variant = id;
+            trigger_position = 0;
+            trigger_match_type = TRIGGER_MATCH_TYPE::BY_PDO_VARIANT;
+            __set_PRIMASK(primask);
+        }
+
         switch (id) {
             case PDO_VARIANT::FIXED:
                 // `mv` is always exact for FIXED PDO
@@ -259,6 +277,7 @@ void DPM::trigger_variant(PDO_VARIANT pdo_variant, uint32_t mv, uint32_t ma) {
     trigger_match_type = (pdo_variant == PDO_VARIANT::UNKNOWN)
         ? TRIGGER_MATCH_TYPE::USE_ANY
         : TRIGGER_MATCH_TYPE::BY_PDO_VARIANT;
+    trigger_seq++;
     __set_PRIMASK(primask);
     request_new_power_level();
 }
@@ -271,6 +290,7 @@ void DPM::trigger_by_position(uint8_t position, uint32_t mv, uint32_t ma) {
     trigger_match_type = TRIGGER_MATCH_TYPE::BY_POSITION;
     trigger_position = position;
     trigger_pdo_variant = PDO_VARIANT::UNKNOWN; // not used in this mode
+    trigger_seq++;
     __set_PRIMASK(primask);
     request_new_power_level();
 }

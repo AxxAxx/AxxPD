@@ -58,6 +58,11 @@ void     axxpd_enable_cable_emu(void);
 void     axxpd_transition_suppress(uint32_t ms);
 void     axxpd_prepare_transition(uint32_t mv, uint8_t pos, uint32_t ms);
 
+/* [FIX 2026-11-27] P1: poll once per main-loop pass. Non-zero (= the new
+ * contract mV) when the negotiated voltage changed with no power request to
+ * explain it; main.c then turns the output off. */
+uint32_t axxpd_unexpected_contract_change(void);
+
 /* Verify PD stack health — force HAS_EXPLICIT_CONTRACT if contract exists */
 void     axxpd_ensure_contract_flag(void);
 
