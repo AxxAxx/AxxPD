@@ -2,13 +2,15 @@
 
 AxxPD provides a dual-layer command interface over USB CDC serial (115200 baud). Commands can be sent from any serial terminal, the built-in WebSerial dashboard (`Tools/AxxPD_Dashboard.html`), or programmatically via SCPI.
 
-**Connection:** USB-C data port. The serial terminal must be enabled in Settings > Mode > Serial terminal (default: ON).
+**Connection:** USB-C data port. The command interface is always available; no setting has to be enabled.
+
+**Echo:** the interface echoes every character it receives (it is also an interactive terminal), so the first line a script reads back after sending a command is the command itself. Skip the echo (and blank lines) before parsing a response -- see [Scripting Examples](#scripting-examples).
 
 **DTR required:** AxxPD only emits CDC output while the host has the port open with DTR asserted. Serial libraries (pyserial) and terminal programs assert DTR on open by default; if you see no responses or events, check that your client raises DTR.
 
 **Conventions:**
 - Commands are case-insensitive
-- Numeric arguments accept V/mV/A/mA suffixes (e.g. `setpps 7500mV 2A`)
+- Numeric arguments accept V/mV/A/mA suffixes (e.g. `setpps 7500mV 2A`). Numbers are plain decimals: hex (`0x10`), exponents (`1e1`) and anything after the unit (`5Volts`) are rejected
 - Multiple commands can be chained with `;` (e.g. `mode avs; set 24V`)
 - Lines prefixed with `#` are asynchronous events (not command responses)
 - SCPI commands start with `*` or `:`; everything else is a shortcut command
@@ -78,11 +80,11 @@ Short, human-friendly commands for interactive use. These are the primary interf
 
 | Command | Description | Notes |
 |---------|-------------|-------|
-| `setpdo <N>` | Request fixed PDO at slot N (1-11) | N >= 8 auto-enters EPR |
+| `setpdo <N>` | Request fixed PDO at slot N (1-11) | N >= 8 auto-enters EPR. A slot that is not advertised, or is a PPS/AVS APDO, is refused with a message (use `setpps` / `setavs`) |
 | `setpps <V> [<I>]` | SPR PPS at V volts, optional current limit | 20 mV voltage step, 50 mA current step |
 | `setavs <V>` | EPR AVS at V volts | 100 mV effective step. Requires `epr` first |
-| `set <V> [<I>]` | Auto-select best PDO type for voltage V | Filtered by current `mode` setting. Auto-enters EPR when V > 21 V and the source is EPR-capable |
-| `mode AUTO\|FIX\|PPS\|AVS` | Set PDO type filter for `set` command | Default: AUTO |
+| `set <V> [<I>]` | Auto-select best PDO type for voltage V | Filtered by current `mode` setting. Auto-enters EPR when V > 21 V and the source is EPR-capable. An invalid current rejects the whole command |
+| `mode AUTO\|FIX\|PPS\|AVS` | Set PDO type filter for `set` command | Default: AUTO. Only `mode` / `:SOUR:MODE` change it (`setpps` / `setavs` do not) |
 
 **Voltage examples:**
 ```
@@ -101,8 +103,8 @@ set 9V 2A               # auto-select with current limit
 | Command | Description | Notes |
 |---------|-------------|-------|
 | `epr` | Enter EPR mode | Resets target to 5V; use `setpdo`/`setavs` next. Auto-retries entry (some sources ignore the first `EPR_Mode(Enter)`) |
-| `spr` | Leave EPR mode | PDO list shrinks back to 1-7 |
-| `rst` | Renegotiate to 5V PDO1 | Also disables the output. Stays in EPR if already entered. Not a hard reset -- unplug for full link reset |
+| `spr` | Cancel a pending EPR entry / auto-retry | Does **not** leave an EPR session that is already active (the PD stack has no sink-initiated EPR exit) -- it then prints a notice; EPR ends when the cable is replugged or the unit reboots (`reboot`) |
+| `rst` | Renegotiate to 5V PDO1 | Also disables the output. Stays in EPR if already entered (replug or `reboot` to leave). Not a hard reset -- unplug for full link reset |
 
 ### Output Control
 
@@ -134,6 +136,8 @@ ovpglitches=<n> ovplatch=<n>   COMP1 OVP transients rejected; last OVP latch rea
 ccglitches=<n> ocpglitches=<n> TPD4S480 FLT / INA228 OCP-alert transients rejected
 ```
 
+The output can also switch off **without** a latched fault when the charger changes the contract voltage on its own while the output is on (for example after re-sending its capabilities): the display shows "PD voltage changed-OFF" and, with the stream on, `#EVT PD_VCHANGE_OFF <mV>` is emitted. Re-enable with `on` after checking the voltage.
+
 `NAME` is one of `INA228_OCP`, `COMP1_OVP` (hardware comparator OVP), `SW_OVP` (contract-relative software OVP, 1 s sustained), `LTC4368`, `INA310_FASTTRIP`, `VOUT_LOST`, `TPD4S480`, `LM5166_PG`, `OPP`, `TIMER`, `AH_LIMIT`, `WH_LIMIT`, `CHARGE_COMPLETE`, `THERMAL`.
 
 COMP1 OVP and TPD4S480 faults are *confirmed before latching* (ESD immunity): a COMP1 trip must persist ≥1–2 ms (or 5 transients within 100 ms) a TPD4S480 FLT ≥5 ms and an INA228 OCP alert ≥2 ms (the alert is latched in the INA228, so a real over-limit always persists); shorter transients are discarded and counted in `ovpglitches` / `ccglitches` / `ocpglitches`. The LTC4368 hardware OVP (~55 V) still acts in microseconds.
@@ -144,7 +148,7 @@ Programmable voltage sequences with configurable step times.
 
 | Command | Description |
 |---------|-------------|
-| `seq add <V> <t_ms>` | Add a voltage step (voltage in V, dwell time in ms). Legacy 3-arg form: `seq add <mV> <mA> <t_ms>` |
+| `seq add <V> <t_ms>` | Add a voltage step (voltage in V, dwell time in ms). Legacy 3-arg form: `seq add <mV> <mA> <t_ms>` (plain non-negative integers, 0-6000 mA) |
 | `seq clear` | Clear all sequence steps (rejected while running) |
 | `seq list` | List current sequence steps |
 | `seq run` | Execute the voltage sequence (non-blocking; prints a measurement after each step) |
@@ -212,7 +216,7 @@ When enabled, every sent/received PD message (except GoodCRC) is emitted as an u
 | `lcdtest` (alias `lcdt`) | Low-level SPI display test (draws red pixels) |
 | `colortest` | Draw labeled color swatches (blocks until a button is pressed) |
 | `swaptest` | LCD byte-order test, Fill vs DrawPixel (blocks until a button is pressed) |
-| `buzzsweep` | Sweep the buzzer 800-5000 Hz |
+| `buzzsweep` | Sweep the buzzer 700-1500 Hz in 100 Hz steps |
 
 **Selftest:** Walks every advertised PDO: one step per Fixed PDO, min/mid/max for each PPS and AVS APDO, plus 5 random voltage steps. Auto-enters EPR if the source supports it. Takes roughly 20-60 seconds. `selftest` first prints a safety warning and waits for a confirmation line — type `OK` to start (anything else aborts). Do not have a load on VBUS during the test (the output voltage jumps between all PDO voltages). The output bleed resistor is engaged during the run so the reported measurements track VBUS on downward steps. Responds with PASS/FAIL per step (judged on the negotiated contract) and prints the measured voltage for each.
 
@@ -232,7 +236,7 @@ Standard Commands for Programmable Instruments. Use these for automated scriptin
 | `*RST` | Reset to 5V PDO1 and disable output (equivalent to `rst`) |
 | `*CLS` | Clear error queue and status |
 | `*OPC?` | Returns `1` when the last voltage request has settled, `0` if still pending |
-| `*WAI` | Block until operation complete; prints `OK`, or `TIMEOUT` after 5 seconds |
+| `*WAI` | Block until operation complete; prints `OK`, or `TIMEOUT` after 5 seconds with the output off / **300 ms with the output on** (protection is not serviced while it blocks). With the output on, poll `*OPC?` instead |
 
 ### :OUTPut
 
@@ -246,7 +250,7 @@ Standard Commands for Programmable Instruments. Use these for automated scriptin
 
 | Command | Description |
 |---------|-------------|
-| `:SOUR:VOLT <value>` | Set target voltage (3.3-48 V) |
+| `:SOUR:VOLT <value>` | Set target voltage (3.3-48 V). Rejected (error -222 plus a message) when no advertised PDO allowed by the `mode` filter provides it -- EPR voltages need `:PD:MODE EPR` first |
 | `:SOUR:VOLT?` | Query target voltage |
 | `:SOUR:CURR <value>` | Set target current limit (0-6 A) |
 | `:SOUR:CURR?` | Query target current |
@@ -271,7 +275,7 @@ Standard Commands for Programmable Instruments. Use these for automated scriptin
 | Command | Description |
 |---------|-------------|
 | `:PD:MODE EPR` | Enter EPR mode |
-| `:PD:MODE SPR` | Leave EPR mode |
+| `:PD:MODE SPR` | Cancel a pending EPR entry / auto-retry. Does not leave an active EPR session (see `spr`) |
 | `:PD:MODE?` | Query current PD mode (returns `EPR` or `SPR`) |
 | `:PD:CONTR?` | Query active contract |
 | `:PD:PDO?` | List available PDOs |
@@ -300,9 +304,9 @@ Standard Commands for Programmable Instruments. Use these for automated scriptin
 
 | Command | Description |
 |---------|-------------|
-| `:CONF:OCP <value>` | Set OCP threshold (accepts A/mA suffix; stored in 100 mA steps, clamped 100-6000 mA; default 5500 mA) |
+| `:CONF:OCP <value>` | Set OCP threshold, 0.1-6 A, stored in 100 mA steps (default 5500 mA). Units: an `A`/`mA` suffix is always honoured; a **bare number up to 6 is amps, above 6 is milliamps**, so the value returned by the query can be written back (`:CONF:OCP 3`, `:CONF:OCP 3000` and `:CONF:OCP 3A` all mean 3 A; `:CONF:OCP 500` is 0.5 A). Replies `OK`; an out-of-range value is rejected with error -222 and an `Error:` line (never clamped) |
 | `:CONF:OCP?` | Query OCP threshold -- returns **milliamps** (e.g. `5500`) |
-| `:CONF:OVP <value>` | Set OVP threshold (accepts V/mV suffix; stored in 1 V steps, clamped 5000-55000 mV; default 55000 mV) |
+| `:CONF:OVP <value>` | Set OVP threshold, 5-55 V, stored in 1 V steps (default 55000 mV). Units: a `V`/`mV` suffix is always honoured; a **bare number up to 55 is volts, above 55 is millivolts** (`:CONF:OVP 20` = `:CONF:OVP 20000` = 20 V). Replies `OK`; out-of-range values are rejected with error -222 |
 | `:CONF:OVP?` | Query OVP threshold -- returns **millivolts** (e.g. `55000`) |
 | `:CONF:OPP?` | Query OPP threshold (100 mW units; query only) |
 | `:CONF:WH?` | Query energy limit (mWh; query only) |
@@ -324,12 +328,15 @@ Events are emitted automatically when state changes. All event lines are prefixe
 | `#EVT CONTRACT <info>` | Active contract changed | `#EVT CONTRACT PDO4,FIXED,20.000V,3.000A,SPR` |
 | `#EVT CONTRACT NONE` | No active contract | |
 | `#EVT PE_STATE <id>` | PE state machine transition (trace mode only) | `#EVT PE_STATE 12` |
+| `#EVT EPR_FAILED` | EPR entry was given up after the automatic retries / recoveries; the unit stays in SPR | |
+| `#EVT PD_VCHANGE_OFF <mV>` | The output was switched off because the source changed the contract voltage unrequested; `<mV>` is the new contract voltage (emitted while the stream is on) | `#EVT PD_VCHANGE_OFF 15000` |
+| `#EVT I2C_RECOVER <n>` | The INA228 I2C bus was recovered after repeated read failures; `<n>` counts recoveries (emitted while the stream is on) | `#EVT I2C_RECOVER 1` |
 
 ---
 
 ## Data Stream Format
 
-When streaming is enabled (`stream on`), lines are emitted at 20 Hz with the prefix `#S`:
+When streaming is enabled, lines with the prefix `#S` are emitted at the configured rate -- 20 Hz by default, 1-1000 Hz with `stream on <rate_hz>`:
 
 ```
 #S <V>,<I>,<W>,<Wh>,<Ah>,<Tdie>,<Tntc>,<output>
@@ -342,8 +349,8 @@ When streaming is enabled (`stream on`), lines are emitted at 20 Hz with the pre
 | W | Power | Watts | `%.3f` |
 | Wh | Accumulated energy | Watt-hours | `%.4f` |
 | Ah | Accumulated charge | Amp-hours | `%.4f` |
-| Tdie | INA228 die temperature | deg C | `%.1f` |
-| Tntc | Board NTC temperature | deg C | `%.1f` |
+| Tdie | INA228 die temperature | deg C (always, regardless of the temperature-unit setting) | `%.1f` |
+| Tntc | Board NTC temperature | deg C (always) | `%.1f` |
 | output | Output state | 0 or 1 | `%u` |
 
 **Example:**
@@ -355,26 +362,42 @@ When streaming is enabled (`stream on`), lines are emitted at 20 Hz with the pre
 
 ## Scripting Examples
 
+The interface echoes each command, and asynchronous `#EVT` / `#S` / `#PD` lines can arrive at any time, so read responses through a small helper that skips the echo, blank lines and `#` lines:
+
+```python
+import serial, time
+ser = serial.Serial('COM3', 115200, timeout=0.2)   # pyserial asserts DTR on open
+
+def cmd(line, wait=1.0):
+    """Send one command; return its response lines (echo and # events removed)."""
+    ser.reset_input_buffer()
+    ser.write((line + '\r\n').encode())
+    out, deadline = [], time.time() + wait
+    while time.time() < deadline:
+        s = ser.readline().decode(errors='replace').strip()
+        if s and s != line and not s.startswith('#'):
+            out.append(s)
+    return out
+```
+
 **Python -- read voltage and current:**
 ```python
-import serial
-ser = serial.Serial('COM3', 115200, timeout=1)
-ser.write(b'meas\r\n')
-print(ser.readline().decode())
+print(cmd('meas'))            # ['V=20.012 I=0.000 Tdie=32.5C Tntc=28.3C i2c=0 s=32 e=0x0']
 ```
 
 **Python -- set voltage and wait for settle:**
 ```python
-ser.write(b'set 12V\r\n')
-ser.write(b'*WAI\r\n')
-response = ser.readline().decode().strip()
-assert response == 'OK'
+cmd('set 12V')
+deadline = time.time() + 5
+while cmd('*OPC?', 0.3) != ['1']:      # works with the output on or off
+    assert time.time() < deadline, 'voltage change did not complete'
 ```
+
+`*WAI` can be used instead while the output is off (`cmd('*WAI', 6) == ['OK']`); with the output on it gives up after 300 ms.
 
 **Python -- record 10 seconds of data:**
 ```python
 ser.write(b'stream on\r\n')
-import time
 t0 = time.time()
 while time.time() - t0 < 10:
     line = ser.readline().decode().strip()
@@ -394,6 +417,6 @@ mode pps; set 9V 2A; *WAI; meas
 
 - **Contract loss turns the output OFF.** A charger hard reset or detach clears the PD contract (`#EVT CONTRACT NONE`) and the firmware switches the output off; re-enable with `on`. Charger-side VBUS is sensed on V_SENSE (`vin=` in `diag`).
 - `epr` is refused when the source does not advertise EPR; EPR entry retries keep the current target and give up after 2 recoveries with `#EVT EPR_FAILED`.
-- Refused while the output is on: `ina228`, `lcdtest`, `buzzsweep`, `dfu`. `*WAI` waits at most 300 ms while the output is on.
+- Refused while the output is on: `ina228`, `lcdtest`, `colortest`, `swaptest`, `i2cscan`, `btntest`, `buzzsweep`, `dfu`. `*WAI` waits at most 300 ms while the output is on.
 - `on` while already on is a no-op. Input overrun / over-long lines are discarded (`ERR input overrun`, -363 / `ERR line too long`, -223), never executed truncated.
 - `setpps V I` arms OCP at min(user OCP, 1.15 × I); the CC limit is dropped on the next request or when leaving PPS.
