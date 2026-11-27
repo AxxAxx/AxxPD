@@ -816,7 +816,23 @@ function parseLine(line) {
       const [n, type, vStr, iStr, mode] = parts;
       const opt = document.createElement('option');
       opt.value = n;
-      opt.textContent = n + ': ' + type + ' ' + parseFloat(vStr).toFixed(1) + 'V ' + parseFloat(iStr).toFixed(2) + 'A ' + mode;
+      // [FIX 2026-11-27] 'list' lines: Fixed = "n,FIXED,V,A,mode"; APDOs carry
+      // a voltage RANGE and a current, a power ("140W") or two currents
+      // (SPR AVS "I15/I20"). They used to be run through parseFloat() and
+      // shown as e.g. "140.00A" / only the minimum voltage.
+      if (type === 'FIXED') {
+        opt.textContent = n + ': ' + type + ' ' + parseFloat(vStr).toFixed(1) + 'V ' + parseFloat(iStr).toFixed(2) + 'A ' + mode;
+      } else {
+        const vr = vStr.split('-').map(x => parseFloat(x)).filter(x => !isNaN(x)).map(x => x.toFixed(1)).join('\u2013');
+        let lim = iStr;
+        if (/W$/.test(iStr)) lim = parseFloat(iStr).toFixed(0) + 'W';
+        else if (iStr.indexOf('/') >= 0) lim = iStr.split('/').map(x => parseFloat(x).toFixed(2)).join('/') + 'A';
+        else if (!isNaN(parseFloat(iStr))) lim = parseFloat(iStr).toFixed(2) + 'A';
+        // 'setpdo' only takes Fixed PDOs: an adjustable PDO needs a voltage,
+        // so it is listed for information and requested with the Set V box.
+        opt.textContent = n + ': ' + type + ' ' + (vr || vStr) + 'V ' + lim + ' ' + mode + ' (use Set V)';
+        opt.disabled = true;
+      }
       $pdoSel.appendChild(opt);
     }
     return;
@@ -1152,18 +1168,42 @@ if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { ch
 async function attemptReconnect() {
   if (updaterActive) return; // the firmware updater owns the port
   if (!port) return; // Clean disconnect, no reconnect
+  // [FIX 2026-11-27] Release the dead handle first. The old code re-opened the
+  // same SerialPort object without ever closing it, so every attempt failed
+  // with "already open" (and after a device reset the object is stale anyway).
+  const stale = port;
+  try { if (writer) await writer.abort(); } catch {}
+  try { if (pipePromise) await pipePromise; } catch {}
+  writer = null;
+  writerReady = null;
+  pipePromise = null;
+  try { await stale.close(); } catch {}
   for (let attempt = 0; attempt < 10; attempt++) {
     await new Promise(r => setTimeout(r, 2000));
-    if (connected) return;
+    if (connected || updaterActive) return;
     if (!port) return;
     try {
-      await port.open({ baudRate: 115200 });
-      writer = null;
-      writerReady = null;
-      pipePromise = null;
+      // Re-find the device among the already-permitted ports by VID/PID (same
+      // rule as fwFindPort): a re-enumerated device may be a new SerialPort.
+      const ports = await navigator.serial.getPorts();
+      const cand = ports.find(p => {
+        const i = p.getInfo();
+        return i.usbVendorId === 0x0483 && i.usbProductId === 0x5740;
+      }) || (ports.length === 1 ? ports[0] : undefined);
+      if (!cand) throw new Error('device not present');
+      try { await cand.open({ baudRate: 115200 }); }
+      catch (e) {
+        if (/already open/i.test(e.message)) { try { await cand.close(); } catch {} }
+        throw e;
+      }
+      port = cand;
+      lineBuf = '';      // drop any pre-disconnect fragment
+      lastSentCmd = '';
       setConnected(true);
       readLoop();
-      setTimeout(() => sendLine('stream on'), 300);
+      // The device may have rebooted: stream is off again and the PDO list /
+      // contract shown are stale.
+      setTimeout(() => { sendLine('stream on'); refreshPdos(); sendLine('ct'); pendingCt = true; }, 300);
       logRx('Reconnected.');
       return;
     } catch (e) {
