@@ -452,8 +452,9 @@ void Settings_SaveDeferred(void)
 
 /**
  * Called from the main super-loop.  Commits any deferred save when it is
- * safe to do so (EPR no longer active), or forces the write after 10 s
- * to avoid losing settings on an unexpected power loss.
+ * safe to do so (EPR no longer active).  While still in EPR the write is
+ * forced after 10 s to bound what an unexpected power loss can lose — but
+ * only with the output OFF (see below).
  */
 void Settings_ProcessDeferred(void)
 {
@@ -477,9 +478,19 @@ void Settings_ProcessDeferred(void)
         return;
     }
 
-    /* Worst case: still in EPR.  After 10 s, force the write.  The flash
-     * erase stall will miss one KeepAlive, causing a Hard Reset + automatic
-     * re-negotiation, but settings are preserved across power loss. */
+    /* Still in EPR.  The page erase stalls the CPU for ~20-40 ms; if that
+     * lands on an EPR KeepAlive exchange the source hard-resets and VBUS
+     * drops to 0 V before the 5 V re-negotiation.
+     * [FIX 2026-11-27] P2: never take that risk while the output is ON (or
+     * in an OCP retry gap) — a live 28-48 V load would lose power because a
+     * setting was saved.  The save stays pending until the output is turned
+     * off or EPR exits; the RAM mirror is already current, so only a power
+     * loss in that span loses the change (settings fall back to the last
+     * stored page).  With the output OFF the 10 s force is kept: a hard
+     * reset then costs nothing but a re-negotiation. */
+    extern volatile uint8_t g_output_enabled;
+    extern uint8_t Ocp_RetryPending(void);
+    if (g_output_enabled || Ocp_RetryPending()) return;
     if ((HAL_GetTick() - settings_save_deferred_tick) >= SETTINGS_DEFERRED_TIMEOUT_MS) {
         settings_do_flash_write();
     }
