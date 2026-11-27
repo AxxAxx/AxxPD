@@ -23,7 +23,8 @@ typedef enum {
 void UI_Init(void);
 void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on);
 void UI_HandleButton(ButtonEvent_t event);
-uint8_t UI_BlocksOutputOn(void); /* 1 = refuse turning the output ON now (pending change / negotiating) */
+uint8_t UI_BlocksOutputOn(void); /* 1 = refuse turning the output ON now (pending / unsent / negotiating change) */
+uint8_t UI_Busy(void);           /* 1 = PD request in progress or a key down: hold flash writes and autostart */
 UIScreen_t UI_GetScreen(void);
 void UI_SetLocked(uint8_t locked);
 uint8_t UI_IsLocked(void);

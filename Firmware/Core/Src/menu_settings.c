@@ -137,6 +137,7 @@ const char* Menu_FormatNumeric(uint16_t mi, int32_t v)
             snprintf(nbuf, sizeof(nbuf), "%luV", u / 1000UL);
             return nbuf;
         case MI_OPP_LIMIT:
+            if (u == 0) return "OFF";
             snprintf(nbuf, sizeof(nbuf), "%luW", u / 10UL);
             return nbuf;
         case MI_TIMER:
@@ -193,15 +194,15 @@ const char* Menu_GetValueStr(uint16_t mi)
     /* Version — read-only: firmware version (SELECT shows FW + HW) */
     if (mi == MI_VERSION) {
         static char vbuf[16];
-        snprintf(vbuf, sizeof(vbuf), "fw:%s", FW_Version());
+        snprintf(vbuf, sizeof(vbuf), "%s", FW_Version());
         return vbuf;
     }
 
     const MI_Entry *entry = Menu_FindMI(mi);
     if (!entry) return "--";
 
-    /* System actions have no value to display */
-    if (entry->fi == MI_NO_FLASH) return "--";
+    /* Actions have no value: ">" marks a row that does something */
+    if (entry->fi == MI_NO_FLASH) return ">";
 
     /* Bool field: read from RAM mirror via field offset */
     uint8_t val = Settings_GetBool(entry->fi);

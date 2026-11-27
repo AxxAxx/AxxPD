@@ -1134,6 +1134,10 @@ int main(void)
               s_skip_last_save = 1U;
               Output_Disable();
               s_skip_last_save = 0U;
+              /* The stored trigger still names the voltage that was lost: a
+               * later Source_Capabilities would request it again by itself.
+               * Pin it to the contract that is there now. */
+              axxpd_repin_trigger();
               FaultLog_Push(FAULT_PD_VCHANGE, (uint16_t)chg_mv, meas_ma());
               UI_FlashMessage("PD voltage changed-OFF", 6000U);
               Buzzer_Disable();
@@ -1249,6 +1253,7 @@ int main(void)
       if (g_boot_power_on && !g_boot_restore_vi && !g_output_enabled && !g_hw_fault
           && g_epr_boot_phase >= 2 && !boot_request_pending()
           && axxpd_get_active_pdo_index() > 0
+          && !UI_Busy()             /* not into a pending / unsent / negotiating change */
           && (uint32_t)(now - g_boot_t0) >= (AUTOSTART_COUNTDOWN_S * 1000U)) {
           g_boot_power_on = 0;            /* fire once */
           /* [FIX 2026-11-15] guarded enable (thermal/fault/cooldown checks);
@@ -1964,8 +1969,11 @@ int main(void)
           if (lv >= 3300) Settings_SaveLastSettings(lv, la);
       }
 
-      /* Deferred flash writes (EPR-safe: skips when PD is in EPR KeepAlive) */
-      Settings_ProcessDeferred();
+      /* Deferred flash writes (EPR-safe: skips when PD is in EPR KeepAlive).
+       * Held while the front panel has a PD request in flight or a key down:
+       * the page erase stalls the PD tick and must not land inside an
+       * exchange the user just started. */
+      if (!UI_Busy()) Settings_ProcessDeferred();
 
       /* Deferred fault beep */
       if (g_fault_pending_beep) {
