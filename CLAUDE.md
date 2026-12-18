@@ -42,7 +42,8 @@ and enters the bootloader itself. Relies on the PC data port powering the board 
   - The release ships the header-patched `AxxPD.bin` and `AxxPD_boot.bin`.
   - The flash gate uses the 230 KB app region, failing above 95 % and warning above 90 %.
 
-**Front-panel UI v3** (`fbf91d0`..`2139d0d`). Spec and research: session scratchpad `uxr/UI_v3_spec.md` (§10 overrides).
+**Front-panel UI v3** (`fbf91d0`..`2d1eb04`, three review rounds; final verdict: no Critical or Important left).
+**Design record, open items and the ordered bench-test plan: `Documentation/ui_v3/README.md`.** Spec: `Documentation/ui_v3/UI_v3_spec.md` (§10 overrides).
 - **Screens.** 5 screens: HOME, LIST (presets + PDOs), GRAPH, STATS, SET.
 - **Buttons.**
   - SELECT tap = next screen.
@@ -56,11 +57,13 @@ and enters the bootloader itself. Relies on the PC data port powering the board 
 - **Settings.** tap = OK, hold = BACK; numeric edits work on a copy.
 - **LIM** is shown only when armed.
 - **Button events.** The extended events are opt-in (`Buttons_SetExtended`), so the boot selector keeps the old events and timing.
-- **Simulator.** A host simulator of the real UI code is in the session scratchpad `uiwork/sim`.
+- **Simulator.** `Tools/ui_sim/run_sim.sh` compiles the REAL ui/buttons/settings/menu code on the host (gcc + Pillow) against faked HAL/PD/main.c: 56/56 checks, screenshots, a 60000-step fuzz. `run_sim.sh fix3` runs the 23 review-regression checks. Re-run after any UI change. It does not cover protection timing or real PD.
 
 **Size.** App 222052 B = 94.3 % of the region, close to the 95 % gate.
 
-**Bench tests needed:**
+**NEXT STEP when resuming:** build (`make -j8 all`, zero warnings expected), flash at 5 V SPR with the output OFF (never in EPR), then work through the bench plan in `Documentation/ui_v3/README.md`. When it passes: merge into `main`, then push only when Axel asks.
+
+**Bench tests needed (summary):**
 - live PPS/AVS ramps under load (no nuisance trips, no false "PD voltage changed-OFF");
 - back-to-back PPS requests;
 - fixed↔PPS crossings with the output on;
@@ -398,6 +401,7 @@ STM32_Programmer_CLI -c port=SWD mode=UR reset=HWrst -w build/AxxPD_boot.bin 0x0
 ## Layout
 - `Firmware/` — CubeIDE project. `Core/Src` app; `axxpd_firmware/` PD glue + CLI;
   `pdsink/` vendored MIT PD stack (afsm FSM, ETL containers); `etl/` vendored ETL.
-- `Tools/` — `axxpd_selftest_full.py` (full test), `charger_test.py`, `AxxPD_Dashboard.html`.
+- `Tools/` — `axxpd_selftest_full.py` (full test), `charger_test.py`, `AxxPD_Dashboard.html`, `axxpd_fwup.py`, `ui_sim/` (host UI simulator).
+- `Documentation/ui_v3/` — front-panel UI v3 spec, research, renders, review history, bench plan.
 - `Documentation/` — command reference, schematic, handover docs.
 - Private dev repo `AxxPD_dev/` is separate/gitignored — do NOT touch from here.

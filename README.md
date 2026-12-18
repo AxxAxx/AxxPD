@@ -125,6 +125,8 @@ python Tools/axxpd_selftest_full.py  # full standalone feature test (colour repo
 
 `axxpd_selftest_full.py` writes a timestamped pass/fail report and exits non-zero on failure.
 
+`Tools/ui_sim/run_sim.sh` is a host simulator for the front panel. It compiles the real UI, button and settings code with gcc, then runs scripted scenarios and a random fuzz, and saves screenshots. It needs no hardware.
+
 ## Firmware Update
 
 A small custom bootloader lives at `0x08000000`; the application runs from `0x08006000` behind it. Three ways to update, easiest first:
@@ -154,8 +156,8 @@ Firmware/         STM32G491 firmware (C/C++17, CubeIDE project)
   axxpd_firmware/ Application code (GPL-3.0)
   Core/ Drivers/  HAL, CMSIS, LCD driver, uGUI
   pdsink/ etl/    USB-PD stack + Embedded Template Library (MIT)
-Tools/            WebSerial dashboard, host-side test scripts
-Documentation/    Schematic (SVG), command reference, photos
+Tools/            WebSerial dashboard, host-side test scripts, UI simulator (ui_sim/)
+Documentation/    Schematic (SVG), command reference, photos, UI design record (ui_v3/)
 ```
 
 The schematic is published as [SVG](./Documentation/AxxPD_Schematic.svg) for reference.
