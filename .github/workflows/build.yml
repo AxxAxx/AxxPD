@@ -12,7 +12,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Build Docker image (compiles firmware)
       run: cd Firmware && docker build -t axxpd-builder -f Containerfile .
@@ -28,7 +28,7 @@ jobs:
         docker run --rm axxpd-builder arm-none-eabi-size /app/build/AxxPD.elf
 
     - name: Upload ELF artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: firmware-elf
         path: AxxPD.elf
