@@ -39,9 +39,8 @@ jobs:
         echo "Flash usage: ${FLASH_USED} / ${FLASH_TOTAL} bytes (${PERCENT}%)"
         echo ""
 
-        # Against the real region the app already sits at ~91 %, so the old
-        # "fail above 90 %" would fail every build. Fail above 95 % (about
-        # 11.7 KB of headroom left at that point), warn above 90 %.
+        # Fail above 95 % (about 11.7 KB of headroom left at that point),
+        # warn above 90 %. The app is at ~81 % since 2026-12-23.
         if [ "$PERCENT" -gt 95 ]; then
           echo "::error::Flash usage ${PERCENT}% exceeds 95% limit (${FLASH_USED} / ${FLASH_TOTAL} bytes)"
           exit 1

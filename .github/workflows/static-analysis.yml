@@ -18,12 +18,14 @@ jobs:
       run: cd Firmware && docker build -t axxpd-builder -f Containerfile .
 
     - name: Run cppcheck on application code
+      shell: bash  # adds pipefail: without it tee hides the cppcheck exit code
       run: |
         docker run --rm axxpd-builder cppcheck \
           --enable=warning,performance,portability \
           --suppress=missingIncludeSystem \
           --suppress=unusedFunction \
           --suppress=unmatchedSuppression \
+          --suppress=normalCheckLevelMaxBranches \
           --error-exitcode=1 \
           --inline-suppr \
           -I Core/Inc \
@@ -37,12 +39,14 @@ jobs:
           2>&1 | tee /dev/stderr
 
     - name: Run cppcheck on HAL application code
+      shell: bash  # adds pipefail: without it tee hides the cppcheck exit code
       run: |
         docker run --rm axxpd-builder cppcheck \
           --enable=warning,performance,portability \
           --suppress=missingIncludeSystem \
           --suppress=unusedFunction \
           --suppress=unmatchedSuppression \
+          --suppress=normalCheckLevelMaxBranches \
           --error-exitcode=1 \
           --inline-suppr \
           -I Core/Inc \

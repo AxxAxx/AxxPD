@@ -1,12 +1,14 @@
 FROM docker.io/alpine:3.22.0
 
+# "=~" pins the version but accepts Alpine patch releases: the repository only
+# keeps the newest build, so an exact "=x.y.z-rN" pin breaks at the next update.
 RUN set -eux; \
     apk add --no-cache \
-        build-base=0.5-r3 \
-        gcc-arm-none-eabi=15.1.0-r0 \
-        g++-arm-none-eabi=15.1.0-r0 \
-        newlib=4.5.0.20241231-r0 \
-        cppcheck=2.14.2-r1 \
+        build-base=~0.5 \
+        gcc-arm-none-eabi=~15.1 \
+        g++-arm-none-eabi=~15.1 \
+        newlib=~4.5 \
+        cppcheck=~2.14 \
         python3=~3.12 \
     ; \
     ln -sf python3 /usr/bin/python;
