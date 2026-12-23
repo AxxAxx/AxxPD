@@ -7,9 +7,10 @@
  * @file    graph.c
  * @brief   Live V/I plot for the GRAPH UI screen.
  *
- * Single grid, two Y-axes: V (left, yellow), I (right, orange). 100-sample
- * rolling window with configurable sample interval: 50/100/300/600 ms for
- * 5s/10s/30s/60s history (set via Settings graph_window). V axis snaps to the
+ * Single grid, two Y-axes: V (left, yellow), I (right, orange). Four rolling
+ * histories of 241 samples (one per pixel column) record all the time, one per
+ * window: 21/42/125/250 ms for 5s/10s/30s/60s. Changing the window therefore
+ * shows its real history at once. V axis snaps to the
  * negotiated PD source voltage; I axis max comes from the negotiated current.
  *
  * Rendering strategy — RAM framebuffer + single DMA blit:
@@ -32,7 +33,6 @@
 #include "lcd.h"
 #include "ugui.h"
 #include "axxpd_main.h"
-#include "settings.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -54,7 +54,8 @@
 
 #define I_AXIS_LABEL_X  285   /* right of graph + margin */
 
-#define GRID_DIVS       4     /* 4 segments = 5 horizontal gridlines */
+#define GRID_DIVS       4     /* V/I: 4 segments = 5 horizontal gridlines */
+#define TIME_DIVS       5     /* time: 5/10/30/60 s -> 1/2/6/12 s per division */
 #define DASH_LEN        3
 #define DASH_GAP        4
 #define LINE_THICKNESS  2
@@ -94,22 +95,29 @@ extern UG_FONT FONT_arial_17X18[];
 /* Off-screen plot framebuffer (RGB565). ~24 KB. */
 static uint16_t plot_fb[FB_W * FB_H];
 
-/* Rolling sample buffer (circular). */
-static uint16_t v_samples_mv[GRAPH_POINTS];
-static uint16_t i_samples_ma[GRAPH_POINTS];
-static volatile uint8_t  sample_index;       /* next slot to write (head of ring) */
-static volatile uint8_t  sample_count;       /* valid samples so far, clamps at GRAPH_POINTS */
+/* One rolling sample buffer (circular) per window; the index is the
+ * graph_window setting. */
+typedef struct {
+    uint16_t v_mv[GRAPH_POINTS];
+    uint16_t i_ma[GRAPH_POINTS];
+    uint8_t  index;                 /* next slot to write (head of ring) */
+    uint8_t  count;                 /* valid samples so far, clamps at GRAPH_POINTS */
+    uint32_t t;                     /* tick of the last sample */
+} Ring_t;
+static Ring_t ring[4];
+static const uint8_t interval_ms[4] = { 21, 42, 125, 250 };   /* window / 240 columns */
+static uint8_t window;              /* the one on screen */
 
 static uint8_t  grid_valid;         /* 0 = labels/grid need a full redraw */
-static uint8_t  last_drawn_index;   /* sample_index at last blit; 0xFF forces a blit */
+static uint8_t  last_drawn_index;   /* ring index at last blit; 0xFF forces a blit */
 static volatile uint16_t v_max_mv;  /* current V-axis ceiling in mV */
 static volatile uint16_t i_max_ma;  /* current I-axis ceiling in mA */
 static uint16_t last_v_max_mv;      /* scale used for last full redraw — mismatch → rescale */
 static uint16_t last_i_max_ma;
 
 /* Autoscale-current I-axis override (0 = inactive, follow negotiated max).
- * Deliberately NOT reset by Graph_Init(): that runs on every GRAPH screen
- * entry and the captured scale must survive navigating away and back. */
+ * Deliberately NOT reset by Graph_Init(): that only clears the
+ * histories; the main loop owns the captured scale. */
 static volatile uint16_t autoscale_i_max_ma = 0;
 
 /* ------------------------------------------------------------------ */
@@ -184,9 +192,9 @@ static void fb_draw_grid(void)
         for (int x = GRAPH_X0; x <= GRAPH_X0 + GRAPH_WIDTH; x++)
             if (((x - GRAPH_X0) % cyc) < DASH_LEN) fb_px(x, gy, COL_GRID);
     }
-    /* Vertical gridlines — always 5 lines (4 divisions), dashes phased from top. */
-    for (int k = 0; k <= GRID_DIVS; k++) {
-        int gx = GRAPH_X0 + k * (GRAPH_WIDTH / GRID_DIVS);
+    /* Vertical gridlines, dashes phased from top. */
+    for (int k = 0; k <= TIME_DIVS; k++) {
+        int gx = GRAPH_X0 + k * (GRAPH_WIDTH / TIME_DIVS);
         for (int y = FB_TOP; y <= GRAPH_Y0; y++)
             if (((y - FB_TOP) % cyc) < DASH_LEN) fb_px(gx, y, COL_GRID);
     }
@@ -231,7 +239,7 @@ static void draw_time_ticks(void)
 {
     int y = GRAPH_Y0 + 2;
     const char *label;
-    switch (Settings_GetGraphWindow()) {
+    switch (window) {
         case 1:  label = "10s"; break;
         case 2:  label = "30s"; break;
         case 3:  label = "60s"; break;
@@ -271,23 +279,19 @@ static void redraw_full_plot(void)
 
 void Graph_Init(void)
 {
-    sample_index = 0;
-    sample_count = 0;
+    memset(ring, 0, sizeof(ring));
     grid_valid = 0;
     last_drawn_index = 0xFF;
     v_max_mv = 5000;     /* placeholder until PD contract sets the real ceiling */
     i_max_ma = 3000;
     last_v_max_mv = 0;   /* differs from v_max_mv → forces full redraw */
     last_i_max_ma = 0;
-    for (int i = 0; i < GRAPH_POINTS; i++) {
-        v_samples_mv[i] = 0;
-        i_samples_ma[i] = 0;
-    }
 }
 
-void Graph_AddSample(float voltage_v, float current_a)
+uint8_t Graph_Tick(uint32_t now, float voltage_v, float current_a)
 {
-    if (!isfinite(voltage_v) || !isfinite(current_a)) return;
+    uint8_t shown = 0;
+    if (!isfinite(voltage_v) || !isfinite(current_a)) return 0;
     int v_mv = (int)(voltage_v * 1000.0f + 0.5f);
     int i_ma = (int)(current_a * 1000.0f + 0.5f);
     if (v_mv < 0) v_mv = 0;
@@ -295,11 +299,22 @@ void Graph_AddSample(float voltage_v, float current_a)
     if (v_mv > 65535) v_mv = 65535;
     if (i_ma > 65535) i_ma = 65535;
 
-    v_samples_mv[sample_index] = (uint16_t)v_mv;
-    i_samples_ma[sample_index] = (uint16_t)i_ma;
-    sample_index++;
-    if (sample_index >= GRAPH_POINTS) sample_index = 0;
-    if (sample_count < GRAPH_POINTS) sample_count++;
+    for (uint8_t w = 0; w < 4U; w++) {
+        Ring_t *r = &ring[w];
+        if (r->count == 0U) r->t = now - interval_ms[w];
+        /* A late loop pass fills every column that has become due, so the
+         * time axis is right however slow the loop is. */
+        for (uint8_t n = 0; n < GRAPH_POINTS && (now - r->t) >= interval_ms[w]; n++) {
+            r->t += interval_ms[w];
+            r->v_mv[r->index] = (uint16_t)v_mv;
+            r->i_ma[r->index] = (uint16_t)i_ma;
+            if (++r->index >= GRAPH_POINTS) r->index = 0;
+            if (r->count < GRAPH_POINTS) r->count++;
+            if (w == window) shown = 1;
+        }
+        if ((now - r->t) >= interval_ms[w]) r->t = now;     /* stalled for a whole window */
+    }
+    if (!shown) return 0;
 
     float neg_v = axxpd_get_negotiated_v();
     float neg_a = axxpd_get_negotiated_a();
@@ -313,12 +328,24 @@ void Graph_AddSample(float voltage_v, float current_a)
     } else if (neg_a > 0.1f) {
         i_max_ma = (uint16_t)(neg_a * 1000.0f + 0.5f);
     }
+    return grid_valid;
+}
+
+void Graph_SetWindow(uint8_t w)
+{
+    if (w > 3U || w == window) return;
+    window = w;
+    last_drawn_index = 0xFF;        /* the next Graph_Draw() paints its history */
+    if (grid_valid) {
+        LCD_Fill(GRAPH_X0 + GRAPH_WIDTH - 32, GRAPH_Y0 + 2, GRAPH_X0 + GRAPH_WIDTH + 2, GRAPH_Y0 + 19, COL_BG);
+        draw_time_ticks();
+    }
 }
 
 void Graph_SetAutoscaleIMax(uint16_t max_ma)
 {
     autoscale_i_max_ma = max_ma;
-    /* i_max_ma itself is updated by the next Graph_AddSample(); Graph_Draw()
+    /* i_max_ma itself is updated by the next Graph_Tick(); Graph_Draw()
      * then sees the ceiling change and does its usual full rescale redraw. */
 }
 
@@ -331,6 +358,7 @@ void Graph_InvalidateGrid(void)
  *  Cheap no-op when no new sample has arrived since the last blit. */
 void Graph_Draw(void)
 {
+    const Ring_t *r = &ring[window];
     uint8_t need_full = (!grid_valid || v_max_mv != last_v_max_mv || i_max_ma != last_i_max_ma);
 
     if (need_full) {
@@ -339,28 +367,28 @@ void Graph_Draw(void)
     }
 
     /* Steady state: skip entirely until a new sample shifts the trace. */
-    if (!need_full && sample_index == last_drawn_index) return;
+    if (!need_full && r->index == last_drawn_index) return;
 
     /* --- Compose the frame in RAM --- */
     memset(plot_fb, 0, sizeof(plot_fb));   /* COL_BG (0x0000) */
     fb_draw_grid();
 
-    for (uint8_t i = 1; i < sample_count; i++) {
-        uint8_t idx_new = (uint8_t)((sample_index + GRAPH_POINTS - i) % GRAPH_POINTS);
-        uint8_t idx_old = (uint8_t)((sample_index + GRAPH_POINTS - i - 1) % GRAPH_POINTS);
+    for (uint8_t i = 1; i < r->count; i++) {
+        uint8_t idx_new = (uint8_t)((r->index + GRAPH_POINTS - i) % GRAPH_POINTS);
+        uint8_t idx_old = (uint8_t)((r->index + GRAPH_POINTS - i - 1) % GRAPH_POINTS);
         int16_t x_new = slot_to_x(GRAPH_POINTS - i);
         int16_t x_old = slot_to_x(GRAPH_POINTS - i - 1);
 
         /* I first, then V on top (V is the primary readout where they overlap). */
-        fb_line_thick(x_old, i_to_y(i_samples_ma[idx_old]),
-                      x_new, i_to_y(i_samples_ma[idx_new]), COL_I_TRACE, LINE_THICKNESS);
-        fb_line_thick(x_old, v_to_y(v_samples_mv[idx_old]),
-                      x_new, v_to_y(v_samples_mv[idx_new]), COL_V_TRACE, LINE_THICKNESS);
+        fb_line_thick(x_old, i_to_y(r->i_ma[idx_old]),
+                      x_new, i_to_y(r->i_ma[idx_new]), COL_I_TRACE, LINE_THICKNESS);
+        fb_line_thick(x_old, v_to_y(r->v_mv[idx_old]),
+                      x_new, v_to_y(r->v_mv[idx_new]), COL_V_TRACE, LINE_THICKNESS);
     }
 
     /* --- Blit the whole plot rect in one DMA transfer --- */
     UG_BMP bmp = { .p = plot_fb, .width = FB_W, .height = FB_H, .bpp = BMP_BPP_16, .colors = 0 };
     LCD_DrawImage(GRAPH_X0, FB_TOP, &bmp);
 
-    last_drawn_index = sample_index;
+    last_drawn_index = r->index;
 }

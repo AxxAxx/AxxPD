@@ -9,14 +9,15 @@
 #include "ina228.h"
 #include "buttons.h"
 
-/* The carousel, in SELECT-tap order. The settings menu is not a screen of its
- * own: it opens from UI_SCREEN_SETTINGS (the SET preview) with a hold. */
+/* The tabs, in - / + order. The settings menu is not a screen of its own: it
+ * opens from UI_SCREEN_SETTINGS with a SELECT tap. */
 typedef enum {
-    UI_SCREEN_DASHBOARD,    /* HOME  */
-    UI_SCREEN_LIST,         /* presets + PDOs */
-    UI_SCREEN_GRAPH,
-    UI_SCREEN_STATS,        /* energy / session statistics */
-    UI_SCREEN_SETTINGS,     /* SET   */
+    UI_SCREEN_DASHBOARD,    /* DSH */
+    UI_SCREEN_PDOS,         /* PDO */
+    UI_SCREEN_GRAPH,        /* GRP */
+    UI_SCREEN_PRESETS,      /* PRE */
+    UI_SCREEN_ENERGY,       /* NRG */
+    UI_SCREEN_SETTINGS,     /* SET */
     UI_SCREEN_COUNT,
 } UIScreen_t;
 

@@ -226,7 +226,6 @@ static volatile uint8_t g_save_on_disable = 0;
 static uint32_t last_ina_ms = 0;
 static uint32_t last_ui_ms = 0;
 static uint32_t last_ntc_ms = 0;
-static uint32_t last_graph_sample_ms = 0;
 
 /* INA228 sampling period */
 #define INA228_SAMPLE_PERIOD_MS   10
@@ -1583,53 +1582,24 @@ int main(void)
           as_prev_out = as_out;
       }
 
-      /* Feed graph samples — checked EVERY loop iteration (not gated by the
-       * 33 ms UI refresh) so the window interval is precise: 50/100/200 ms gives
-       * exactly a 5/10/20 s window, and the scroll speed tracks the setting.
-       * (Nesting this in the 33 ms gate quantized the interval to ~33 ms steps,
-       * so the real window was ~6.6/13.2/23 s and didn't match the label.) */
+      /* Graph samples, every loop iteration and on every screen, so the history
+       * is there when the graph is opened (graph.c keeps the intervals).
+       * Blit NOW, in sample cadence — routing this through the 33 ms UI tick
+       * beat against the sample interval (frame gaps alternated 33/66 ms) and
+       * scrolled visibly jerky. NOT while the fault overlay owns the screen:
+       * this blit bypasses UI_Update's overlay gating and would repaint the
+       * plot right over the red screen; the dismiss path forces a full redraw.
+       * On entry the axes are invalid until UI_Update has cleared the screen
+       * and drawn them, so nothing is blitted over the previous screen. */
       {
           static uint8_t was_on_graph = 0;
           uint8_t on_graph = (UI_GetScreen() == UI_SCREEN_GRAPH) ? 1 : 0;
-          if (on_graph && !was_on_graph) {
-              Graph_Init();
-              last_graph_sample_ms = now;
-          }
-          if (on_graph) {
-              /* window = 240 intervals (241 px columns); 5/10/30/60 s ->
-               * 21/42/125/250 ms. One pixel per sample. */
-              uint32_t interval_ms;
-              switch (Settings_GetGraphWindow()) {
-                  case 1:  interval_ms = 42;  break;  /* 10s */
-                  case 2:  interval_ms = 125; break;  /* 30s */
-                  case 3:  interval_ms = 250; break;  /* 60s */
-                  default: interval_ms = 21;  break;  /* 5s */
-              }
-              if ((now - last_graph_sample_ms) >= interval_ms) {
-                  /* Advance by the interval (not to `now`) so loop lateness
-                   * doesn't stretch the window; resync if we fell >1 interval
-                   * behind (e.g. after a long redraw). */
-                  last_graph_sample_ms += interval_ms;
-                  if ((now - last_graph_sample_ms) >= interval_ms) {
-                      last_graph_sample_ms = now;
-                  }
-                  Graph_AddSample(g_ina_reading.voltage_v, g_ina_reading.current_a);
-                  /* Blit NOW, in sample cadence — routing this through the 33 ms
-                   * UI tick beat against the sample interval (frame gaps
-                   * alternated 33/66 ms) and scrolled visibly jerky.
-                   * NOT while the fault overlay owns the screen: this blit
-                   * bypasses UI_Update's overlay gating and would repaint the
-                   * plot (and, on a rescale, wipe the label gutters) right over
-                   * the red screen. Sampling above continues so the history —
-                   * including the fault transient — is intact on dismissal;
-                   * the dismiss path forces a full redraw via the screen-
-                   * transition logic (prev_screen reset -> Graph_InvalidateGrid). */
-                  if (!UI_FaultActive()) {
-                      Graph_Draw();
-                  }
-              }
-          }
+          if (on_graph != was_on_graph) Graph_InvalidateGrid();
           was_on_graph = on_graph;
+          if (Graph_Tick(now, g_ina_reading.voltage_v, g_ina_reading.current_a) &&
+              on_graph && !UI_FaultActive()) {
+              Graph_Draw();
+          }
       }
 
       /* UI refresh (33 ms / ~30 Hz) */

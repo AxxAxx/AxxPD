@@ -9,11 +9,25 @@ or ROM DFU / SWD for recovery. NOTE (2026-11-21): in EPR mode (every boot on an 
 charger enters it to list 28 V+; pdsink has no sink-initiated EPR exit) `fwup` sets a one-shot
 flag (TAMP BKP14R) and reboots; that boot negotiates plain 5 V SPR (no EPR/USB/selector, ≤15 s)
 and enters the bootloader itself. Relies on the PC data port powering the board (D5). The old
-`-FWUP` → `reboot` fallback in `axxpd_fwup.py` remains for older firmware. NOT yet HW-tested.
+`-FWUP` → `reboot` fallback in `axxpd_fwup.py` remains for older firmware. HW-tested 2026-12-23: updated over USB from EPR mode (stepped to 5 V first).
 
 ---
 
-## Branch `fixes-and-ui-v2` (2026-11-27) — newest, NOT flashed, NOT merged
+## Classic UI (2026-12-23, was branch `ui-classic`) — newest, on `main`; flashed 2026-12-23 (USB, app CRC 0x637843BB). Bench: only the graph (5 s scale timed by hand) is confirmed; the load tests are open
+
+All work is on the single branch `main` since 2026-12-23. Built on `fixes-and-ui-v2` (all its bug fixes included). Axel preferred the old navigation, so the front panel has the six tabs again: **DSH PDO GRP PRE NRG SET**.
+- **Browsing:** −/+ = previous/next tab, SELECT click = enter, hold = hint only.
+- **Changing (yellow bar):** −/+ act on a working copy; click = cancel; hold (600 ms) = confirm; 10 s idle = cancel. Nothing is sent or stored before the hold. DSH: click goes V → A → cancel, a hold applies both.
+- **Settings:** click opens / changes, hold saves, "Back" is the last row. Dialogs: click = NO, hold = YES. On-screen text says "click", never "tap".
+- **Kept from v3:** the request, negotiation-watch, re-pin, reject and lock-chord code. `dsh_apply()` picks the path: same PPS/AVS span with the output on, or current only → `live_service()` walks there in ≤0.5 V requests (~2 V/s, short protection windows); anything else → `ui_request()`, output OFF first. PDO and PRE always use `ui_request()`.
+- **Gone from v3:** live steps per key press, LIST, the SET preview, "NOT SENT".
+- **LIM:** the current row says LIM; it shows the charger's maximum when no limit is armed. It is a trip limit at 1.15×. A limiter that lowers the PPS voltage to hold the current was built, simulated and **rejected by Axel (2026-12-23)**: too complicated, and the voltage must not move by itself. Do not re-propose it.
+- **Graph:** `graph.c` keeps four histories (5/10/30/60 s) that record on every screen (`Graph_Tick()` each main loop pass). GRP previews the window being chosen (`Graph_SetWindow()`); cancel goes back. 5 time divisions, 4 V/I divisions. A late main loop fills every column that is due, so the time axis is right at any loop speed (lost samples made 5 s show ~11 s). Drawing text is the slowest part of a pass: the top bar is redrawn on change plus once a second, the GRP numbers 5 times a second.
+- **Open:** a power loss during a settings save can reset everything to defaults (single copy in flash); most beeps are still 1 kHz while the CSS-73B16K peaks near 2.7 kHz.
+- **Simulator:** `Tools/ui_sim/run_sim.sh` (~30 s): `tour`, `regress` and 3 fuzz seeds in parallel. It now stops on a compile error (it used to re-run the old binary and report its passes).
+- **Bench plan:** `Documentation/ui_classic.md`. The v3 section below is history where it describes keys and screens; its protection notes still apply.
+
+## `fixes-and-ui-v2` (2026-11-27, merged into `main`) — flashed 2026-12-18, NOT bench-tested
 
 **Bug fixes** (`2ed91f6`..`7dfd347`, plus `55733e0`) from a three-agent Fable review:
 - **PD.**
@@ -133,8 +147,14 @@ reports its own `FAULT_SW_OVP` (15, "OVP (Software)" / `SW_OVP`); CLI `clear` no
 `g_fault_suppress_until = 0` (24.8-day signed-wrap bug).
 Piezo test result: ~23+23 spikes rejected with output ON; one sustained (>1 ms) COMP1 upset
 after 10–15 direct close hits remains. **Rest is hardware (next spin):** RC on PB1 V_SENSE,
-external pull-up + cap on TPD FLT (PF1 has internal pull-up only), enclosure bond at H4 →
-1 MΩ ‖ 4.7 nF ≥2 kV (currently hard GND), verify anodizing contact at the screw.
+external pull-up + cap on TPD FLT (PF1 has internal pull-up only).
+**Enclosure ground (2026-12-23, replaces the earlier 1 MΩ ‖ 4.7 nF idea):** bond the case directly to
+GND. Both USB-C shells are hard GND and touch the case now and then, which bypasses any R‖C. H4 (USB
+end) is the bond and needs bare metal, no anodizing; proposed for the next spin: ground H1 too, keep
+H2/H3 (output end) isolated. Output + touching the case is then a short circuit (manual).
+Bench 2026-12-23: case to USB shell 0–1 Ω, the owner could no longer provoke a fault, and all glitch
+counters were 0. Method and output state during that test were not recorded, so repeat the piezo test
+with the output on.
 INA228 ALERT (2026-11-21): same confirm scheme — EXTI arms, SysTick trips via `ocp_handle_trip` if
 still low ≥2 ms (chip latch → real trips persist), else `ocpglitches`. The main-loop ALERT safety
 net must NOT clear the latch while a confirm is pending (review-found: ping-pong = OCP never
@@ -402,6 +422,7 @@ STM32_Programmer_CLI -c port=SWD mode=UR reset=HWrst -w build/AxxPD_boot.bin 0x0
 - `Firmware/` — CubeIDE project. `Core/Src` app; `axxpd_firmware/` PD glue + CLI;
   `pdsink/` vendored MIT PD stack (afsm FSM, ETL containers); `etl/` vendored ETL.
 - `Tools/` — `axxpd_selftest_full.py` (full test), `charger_test.py`, `AxxPD_Dashboard.html`, `axxpd_fwup.py`, `ui_sim/` (host UI simulator).
-- `Documentation/ui_v3/` — front-panel UI v3 spec, research, renders, review history, bench plan.
+- `Documentation/ui_classic.md` — current front-panel UI: rules and bench plan.
+- `Documentation/ui_v3/` — previous front-panel UI v3 spec, research, renders, review history, bench plan.
 - `Documentation/` — command reference, schematic, handover docs.
 - Private dev repo `AxxPD_dev/` is separate/gitignored — do NOT touch from here.

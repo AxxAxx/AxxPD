@@ -160,10 +160,18 @@ void axxpd_request_voltage(uint32_t mv, uint32_t ma)
     for (uint8_t i = 0; i < ncaps; i++) if (kind(caps[i]) == 0 && ((caps[i] >> 10) & 0x3FF) * 50 == mv) { rq((uint8_t)(i + 1), mv, ma); return; }
     rq(1, 5000, 0);
 }
+/* the front panel never moves a live output by more than 0.5 V per request */
+static void live_jump(uint32_t mv)
+{
+    extern volatile uint8_t g_output_enabled;
+    uint32_t d = mv > c_mv ? mv - c_mv : c_mv - mv;
+    if (g_output_enabled && d > 500) printf("[%6u] !!! %u mV jump requested with the output on\n", now_ms, d);
+}
 void axxpd_request_pdo_position(uint8_t pos)
 {
     printf("[%6u] REQ position %u\n", now_ms, pos);
     uint32_t p = caps[pos - 1];
+    if (kind(p) == 0) live_jump(((p >> 10) & 0x3FF) * 50);
     rq(pos, kind(p) == 0 ? ((p >> 10) & 0x3FF) * 50 : ((p >> 8) & 0xFF) * 100, 0);
 }
 void axxpd_request_apdo(uint8_t avs, uint8_t pos, uint32_t mv, uint32_t ma, uint32_t sup)
@@ -172,12 +180,13 @@ void axxpd_request_apdo(uint8_t avs, uint8_t pos, uint32_t mv, uint32_t ma, uint
     printf("[%6u] REQ apdo %s pos=%u mv=%u ma=%u suppress=%u  (dt=%u)\n", now_ms, avs ? "AVS" : "PPS", pos, mv, ma, sup, now_ms - last);
     last = now_ms; last_sup = sup;
     ap_mv = mv; ap_ma = ma; ap_avs = avs;
+    live_jump(mv);
     if (!pos) for (uint8_t i = 0; i < ncaps; i++) {
         uint32_t p = caps[i]; if (kind(p) != (avs ? 2 : 1)) continue;
         uint32_t lo = ((p >> 8) & 0xFF) * 100, hi = ((p >> 17) & (avs ? 0x1FF : 0xFF)) * 100;
         if (mv >= lo && mv <= hi && (ma == 0 || ma <= pmax(p, mv))) { pos = (uint8_t)(i + 1); break; }
     }
-    rq(pos, mv, ma);
+    rq(pos, avs ? mv / 100 * 100 : mv, ma);      /* the AVS RDO has 100 mV resolution */
 }
 uint8_t axxpd_request_done(void)
 {
@@ -234,7 +243,10 @@ HAL_StatusTypeDef INA228_ResetEnergy(INA228_t *d) { (void)d; return HAL_OK; }
 void Buzzer_Click(void) {} void Buzzer_Confirm(void) {} void Buzzer_Fault(void) {}
 void Buzzer_Enable(void) {} void Buzzer_Disable(void) {}
 void Buzzer_Warn(void) { printf("[%6u] (chirp)\n", now_ms); }
-void Graph_Init(void) {} void Graph_Draw(void) {} void Graph_InvalidateGrid(void) {}
+static uint32_t loop_ms = 1;        /* graph tick only every loop_ms: a slow main loop */
+static uint8_t wave = 0;            /* 1 = V and I vary, to see the graph */
+void LCD_DrawImage(uint16_t x, uint16_t y, UG_BMP *b)
+{ for (int j = 0; j < b->height; j++) for (int i = 0; i < b->width; i++) if (x + i < W && y + j < 172) fb[(y + j) * W + x + i] = ((uint16_t *)b->p)[j * b->width + i]; }
 static void fault(uint8_t src) { g_hw_fault = 1; g_fault_source = src; g_fault_seq++; Output_Disable(); printf("[%6u] FAULT %u\n", now_ms, src); }
 
 /* ---------------- main loop ---------------- */
@@ -246,7 +258,14 @@ static void loop_1ms(void)
     pd_tick();
     g_ina_reading.voltage_v = g_output_enabled ? (float)c_mv / 1000.0f : 0.0f;
     g_ina_reading.current_a = g_output_enabled ? 1.23f : 0.0f;
+    if (wave) { g_ina_reading.voltage_v = 7.0f + ((now_ms / 2000) % 2); g_ina_reading.current_a = 1.0f + (float)(now_ms % 10000) / 5000.0f; }
     g_ina_reading.power_w = g_ina_reading.voltage_v * g_ina_reading.current_a;
+    {   /* as in main.c */
+        static uint8_t was = 0; uint8_t on = UI_GetScreen() == UI_SCREEN_GRAPH;
+        if (on != was) Graph_InvalidateGrid();
+        was = on;
+        if (now_ms % loop_ms == 0 && Graph_Tick(now_ms, g_ina_reading.voltage_v, g_ina_reading.current_a) && on && !UI_FaultActive()) Graph_Draw();
+    }
     for (ButtonEvent_t ev = Buttons_GetEvent(); ev != BTN_NONE; ev = Buttons_GetEvent()) {
         n_ev[ev]++;
         if (!quiet && ev != BTN_INC_REPEAT && ev != BTN_DEC_REPEAT) printf("[%6u] ev %s\n", now_ms, evn[ev]);
@@ -258,6 +277,7 @@ static void loop_1ms(void)
             else if (g_output_enabled) Output_Disable(); else Output_Enable();
         } else UI_HandleButton(ev);
     }
+    if (now_ms % 10 == 0) UI_ToolTick(&g_ina_reading);
 in_deferred = 1;
     if (!UI_Busy()) Settings_ProcessDeferred();
     in_deferred = 0;
@@ -301,19 +321,28 @@ static int n_pass = 0, n_fail = 0;
 static void expect(int cond, const char *what) { quiet = 0; printf("CHECK %-58s %s\n", what, cond ? "PASS" : "FAIL"); if (cond) n_pass++; else n_fail++; }
 static uint16_t px(int x, int y) { return fb[x + y * W]; }
 static void section(const char *s) { printf("\n===== %s =====\n", s); }
-/* back to HOME from any carousel screen (not from inside menus) */
-static void sync_home(void) { run(600); if (UI_IsLocked()) UI_SetLocked(0); for (int i = 0; i < 6 && UI_GetScreen() != UI_SCREEN_DASHBOARD; i++) { tap(B_SEL); run(450); } run(2200); }
+/* back to DSH from any tab (not from inside the settings menu): an edit that
+ * is open times out first */
+static void sync_home(void)
+{
+    uint8_t q = quiet; quiet = 1;
+    run(10600);
+    if (UI_IsLocked()) UI_SetLocked(0);
+    for (int i = 0; i < 6 && UI_GetScreen() != UI_SCREEN_DASHBOARD; i++) tap(B_INC);
+    run(2200); quiet = q;
+}
+static void go(UIScreen_t s) { for (int i = 0; i < 6 && UI_GetScreen() != s; i++) tap(B_INC); run(100); }
 
 /* Random keys, chargers, faults and contract losses: looks for crashes,
  * drawing outside the panel, and requests no PDO can serve. */
+static unsigned fuzz_seed = 12345; static long fuzz_steps = 20000;
 static void fuzz(void)
 {
     static const uint16_t keys[4] = { B_INC, B_DEC, B_SEL, B_PWR };
-    unsigned seed = 12345, n_req0 = 0;
-    (void)n_req0;
+    unsigned seed = fuzz_seed;
     quiet = 2;
     section("fuzz");
-    for (long it = 0; it < 60000; it++) {
+    for (long it = 0; it < fuzz_steps; it++) {
         seed = seed * 1103515245u + 12345u; unsigned r = (seed >> 8) & 0xFFFF;
         seed = seed * 1103515245u + 12345u; unsigned r2 = (seed >> 8) & 0xFFFF;
         switch (r % 40) {
@@ -336,15 +365,12 @@ static void fuzz(void)
         n_scr[UI_GetScreen()]++; n_lock += UI_IsLocked();
     }
     quiet = 0;
-    printf("fuzz: %lu requests; screen visits %lu %lu %lu %lu %lu; locked %lu\n", n_rq, n_scr[0], n_scr[1], n_scr[2], n_scr[3], n_scr[4], n_lock);
+    printf("fuzz: %lu requests; screen visits %lu %lu %lu %lu %lu %lu; locked %lu\n", n_rq, n_scr[0], n_scr[1], n_scr[2], n_scr[3], n_scr[4], n_scr[5], n_lock);
     printf("fuzz done at t=%u\n", now_ms);
 }
 
-extern void scenarios(void);
 #include "scenarios.inc"
-#include "fix_scen.inc"
-#include "rev_scen.inc"
-#include "fix3_scen.inc"
+#include "regress.inc"
 
 int main(int argc, char **argv)
 {
@@ -357,14 +383,10 @@ int main(int argc, char **argv)
     charger(2);
     UI_Init();
     run(200);
-    if (argc > 1 && !strcmp(argv[1], "fix")) { fix_scenarios(); printf("\nchecks: %d pass, %d fail\n", n_pass, n_fail); return 0; }
-    if (argc > 1 && !strcmp(argv[1], "fix3")) { rev_scenarios(); fix3_scenarios(); printf("\nchecks: %d pass, %d fail\n", n_pass, n_fail); return 0; }
-    scenarios();
-    fix_scenarios();
-    rev_scenarios();
-    fix3_scenarios();
-    printf("\nchecks: %d pass, %d fail\n", n_pass, n_fail);
-    flash_chk = 1;
-    fuzz();
+    const char *part = (argc > 1) ? argv[1] : "tour";
+    if (!strcmp(part, "tour")) scenarios();
+    else if (!strcmp(part, "regress")) regress();
+    else { if (argc > 2) fuzz_seed = (unsigned)atoi(argv[2]); flash_chk = 1; fuzz(); }
+    printf("%s %s: %d pass, %d fail, !-marks %lu\n", part, argc > 2 ? argv[2] : "", n_pass, n_fail, n_bang);
     return 0;
 }

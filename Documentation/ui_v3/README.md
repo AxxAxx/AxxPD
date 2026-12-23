@@ -1,15 +1,15 @@
 # Front-panel UI v3: design record and handover
 
-Status 2026-11-27: implemented on branch `fixes-and-ui-v2`, built clean, and checked in the host simulator. **Not flashed, not bench-tested, not merged.**
+> **Superseded 2026-12-23** by `../ui_classic.md` (branch `ui-classic`): the keys and screens described here are no longer the current UI. The simulator scenarios named here were replaced too.
+
+Status 2026-11-27: implemented on branch `fixes-and-ui-v2`, built clean, and checked in the host simulator. Merged into `main` 2026-12-23. The investigation report and render scripts are kept locally, not in this repo.
 
 ## Files
 
 | File | What it is |
 |---|---|
 | `UI_v3_spec.md` | **The binding spec.** §10 (v3.1 amendments, from the advisor review) overrides §0–9. |
-| `AxxPD_UI_Investigation.md` / `.pdf` | Revision 2 investigation: problems with the old UI, before/after renders, plan. Superseded by the spec where they differ (e.g. live steps, 5 screens). |
 | `img/` | Design renders. `b_*` = old UI, `a_*` = proposed (rev 2), `legend.png` = key meanings. |
-| `render/` | Python/PIL scripts that drew the renders and built the PDF. They contain absolute scratch paths, so fix those before re-running. |
 | `sim_screens/` | Contact sheets from the simulator running the **real** firmware drawing code: what the device should look like. |
 | `../../Tools/ui_sim/` | Host simulator. `./run_sim.sh` runs the full suite, screenshots and fuzz; `./run_sim.sh fix3` runs the review regression checks. |
 

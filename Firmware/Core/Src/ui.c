@@ -5,7 +5,7 @@
 
 /**
  * @file    ui.c
- * @brief   TFT UI — HOME, LIST, GRAPH, STATS, SET + settings menu (LCD 320x172)
+ * @brief   TFT UI — DSH, PDO, GRP, PRE, NRG, SET + settings menu (LCD 320x172)
  *
  * Screen layout (320x172 landscape):
  *
@@ -16,16 +16,19 @@
  *   |  CONTENT AREA  (105px)                  |  — screen-specific
  *   |                                         |
  *   +-----------------------------------------+  y=142 (NAVBAR_Y)
- *   |  BAR  [HOME] . . . . .    | hold: SET A |  y=142..171 — where am I + what a SELECT hold does
+ *   |  TABS [DSH] PDO GRP PRE NRG SET         |  y=142..171 — yellow while something is being changed
  *   +-----------------------------------------+  y=171
  *
  * Four keys in a row:  -  +  SELECT  ON/OFF
- *   SELECT tap   next screen (HOME > LIST > GRAPH > STATS > SET > HOME);
- *                in menus and dialogs: OK / NO
- *   SELECT hold  the action named in the bar's right cell (600 ms, the cell
- *                fills while held); in menus: BACK; in dialogs: YES
- *   - and +      change the value / move the cursor; both held 1 s = lock
- *   ON/OFF       output toggle (main.c)
+ *
+ *                 - / +                      SELECT tap          SELECT hold (600 ms)
+ *   Browsing      previous / next screen     enter the screen    (hint)
+ *   Changing      change value / cursor      leave, no change    confirm and leave
+ *
+ *   On DSH the tap goes V -> A -> leave; a hold applies both. Nothing is ever
+ *   sent or stored before the hold. 10 s without a key = leave, no change.
+ *   Menus: tap = open the row ("Back" rows go up). Dialogs: tap = NO, hold = YES.
+ *   - and + together, held 1 s = lock / unlock.   ON/OFF = output (main.c).
  *
  * Flicker-free drawing: each function overdraws with background color (no
  * full-screen clears), and incremental redraw tracking skips unchanged rows.
@@ -223,42 +226,44 @@ static UIScreen_t  current_screen = UI_SCREEN_DASHBOARD;
 static uint8_t     ui_locked = 0;         /* 1 = keys locked: only the - and + chord
                                            * (unlock) and PWR-to-OFF work (main.c) */
 
-/* Settings menu — entered from the SET screen with a hold */
+/* Changing mode: SELECT tapped on DSH / PDO / GRP / PRE. - and + then act on
+ * the working copies below; only a SELECT hold sends or stores them. */
+static uint8_t     s_edit = 0;
+static uint8_t     s_fld = 0;            /* DSH: 0 = volts, 1 = amps */
+static uint32_t    e_mv = 0, e_lim = 0;  /* DSH: chosen voltage; current limit, 0 = none */
+static uint32_t    s_edit_tick = 0;      /* last key while changing (10 s idle = leave) */
+
+/* Settings menu — entered from the SET screen with a tap */
 static uint8_t     s_in_settings = 0;
 static uint8_t     settings_group = 0;   /* cursor in group list (level 0) */
 static uint8_t     settings_item  = 0;   /* cursor within a group (level 1) */
 static uint8_t     settings_level = 0;   /* 0=browsing groups, 1=inside a group */
-static uint8_t     settings_adjusting_flag = 0;  /* 1 while editing a numeric value */
-static int32_t     s_edit_val = 0;       /* working copy of that value (stored on tap) */
+static uint8_t     settings_adjusting_flag = 0;  /* 1 while changing a setting */
+static int32_t     s_edit_val = 0;       /* working copy of that value (also the GRP window) */
 
 /* Confirm dialog (hold = YES, tap = NO, 10 s idle = NO) */
 enum { DLG_NONE = 0, DLG_DEFAULTS, DLG_REBOOT, DLG_PRESETS, DLG_STATS, DLG_SELFTEST };
 static uint8_t     s_dlg = DLG_NONE;
 static uint32_t    s_dlg_tick = 0;
 
-/* LIST screen: presets P1..P5, then the usable PDOs (Fixed, PPS, AVS) */
+/* PDO and PRE screens share one list. Rows 0..PRESET_SLOTS-1 are the presets,
+ * the rows after them the usable PDOs (Fixed, PPS, AVS). */
 static uint8_t     list_cursor = 0, list_scroll = 0;
 static uint8_t     s_list_prev_cursor = 0xFF, s_list_prev_scroll = 0xFF;
 static uint32_t    s_list_prev_hash = 0;
-static uint32_t    s_list_tick = 0;      /* last key on LIST (10 s idle re-seeds the cursor) */
 static uint8_t     l_pos[14], l_n = 0;   /* PDO rows: 1-based source_caps positions */
 
-/* HOME: -/+ step the target. A step inside a PPS/AVS range is LIVE (sent,
- * coalesced, as that APDO). A step to a voltage only a Fixed PDO has, or
- * across a gap between ranges, starts a PENDING change (yellow) that a
- * SELECT hold applies. The current limit is always live. */
-static uint8_t     s_tgt_i = 0;          /* -/+ target: 0 = volts, 1 = amps */
-static uint8_t     s_pend = 0;           /* pending voltage change shown, not sent */
-static uint32_t    s_pend_mv = 0, s_pend_tick = 0;
-static uint8_t     s_hint = 0;           /* first SELECT tap while pending */
-static uint32_t    s_hint_tick = 0;
+/* Sender for a change that keeps the output as it is: one inside the PPS/AVS
+ * span in use, or of the current limit only (see dsh_apply). */
 static uint8_t     s_live = 0;           /* SET row shows the live targets below */
-static uint8_t     s_live_dirty = 0;     /* target not sent yet */
+static uint8_t     s_live_dirty = 0;     /* target not (completely) sent yet */
 static uint8_t     s_live_infl = 0;      /* request sent, contract not there yet */
 static uint32_t    s_live_mv = 0, s_live_lim = 0;   /* limit: 0 = none (PDO maximum) */
-static uint32_t    s_live_due = 0, s_live_sent = 0, s_live_touch = 0;
+static uint32_t    s_live_sent = 0, s_live_touch = 0;
+static uint32_t    s_live_lim0 = 0;      /* limit armed before the change... */
+static uint8_t     s_live_landed = 0;    /* ...comes back if not one request was accepted */
+static uint8_t     s_live_ann = 0;       /* say "Applied" when it has arrived */
 static uint8_t     s_neg = 0, s_neg_off = 0;   /* applied request being negotiated */
-static uint32_t    s_live_req_mv = 0;    /* voltage of the live request in flight */
 /* Whose request is the contract? s_my_seq is the DPM trigger sequence after
  * the front panel's own last request; a different value now means the CLI (or
  * another part of the firmware) has requested something since. Then the UI
@@ -277,19 +282,13 @@ static uint8_t     s_rep_block = 0;      /* repeat stopped at an edge: needs a f
 /* What the last fresh -/+ press changed — restored when it turns out to be
  * the first key of the - and + chord (BTN_CHORD_BEGIN). */
 static struct {
-    uint32_t mv, lim, pend_mv, tick;
+    uint32_t mv, lim, tick;
     int32_t  edit;
-    uint8_t  pend, live, cursor, group, item;
+    uint8_t  scr, cursor, group, item;
 } s_undo;
-/* The snapshot may only be restored for THAT press: before it repeated,
- * before anything it changed was sent, and within the driver's 400 ms chord
- * window. Otherwise a stale snapshot would come back as one big step. */
+/* The snapshot may only be restored for THAT press: before it repeated and
+ * within the driver's 400 ms chord window. */
 static uint8_t     s_undo_ok = 0;
-
-/* GRAPH: a window change waits out the chord window before it is applied
- * (it restarts the trace, which an undo could not bring back). */
-static int8_t      s_gw_dir = 0;
-static uint32_t    s_gw_tick = 0;
 
 /* SELECT validity. s_ctx is bumped on every mode change that must void a
  * SELECT that is already down (fault, apply, cancel, dialog, lock...); a tap
@@ -310,7 +309,7 @@ static uint8_t     s_msg_seq = 0;
 /* Redraw caches: view = what owns the content area. A change clears it and
  * resets every per-screen cache (see UI_Update). */
 static uint16_t    s_prev_view = 0xFFFF;
-static uint8_t     s_home_inv = 1;       /* HOME statics must be redrawn */
+static uint8_t     s_home_inv = 1;       /* the view was cleared: DSH and GRP text must be redrawn */
 
 /* Fault overlay state.  s_fault_acked_seq holds the g_fault_seq value the
  * user last dismissed with SELECT.  A fault is "unacknowledged" — and the
@@ -511,7 +510,7 @@ static void caps_scan(void)
     }
 }
 
-/* PDO rows of the LIST screen in display order: Fixed, then PPS, then AVS. */
+/* PDO rows in display order: Fixed, then PPS, then AVS. */
 static void list_build(void)
 {
     l_n = 0;
@@ -626,8 +625,7 @@ static uint32_t cur_mv(void) { return s_live ? s_live_mv : neg_mv(); }
 /* The current limit: 0 = none (the PDO's maximum applies). While idle this is
  * exactly what is ARMED (axxpd_get_cc_limit): the INA228 OCP sits at
  * min(user OCP, 1.15 x limit), and on PPS/AVS the same value is the requested
- * operating current. "LIM" on screen never shows a number that is not armed —
- * without a limit it reads "max". A PPS contract that came up below the
+ * operating current. Without a limit the SET row shows the maximum. A PPS contract that came up below the
  * APDO's maximum (e.g. "restore last V/I" at boot) is armed by UI_Update. */
 static uint32_t cur_lim(void)
 {
@@ -640,11 +638,41 @@ static uint32_t act_max_ma(void)
     return c_active ? pdo_max_ma(c_pdo[c_active - 1U], cur_mv()) : 0U;
 }
 
+/* The most the source can give at mv, from the PDO dsh_apply would use. */
+static uint32_t max_at(uint32_t mv)
+{
+    if (mv == cur_mv()) return act_max_ma();
+    const VRange_t *r = rng_for(mv);
+    uint8_t fp = fix_pos(mv);
+    return r ? pdo_max_ma(r->pdo, mv) : fp ? pdo_max_ma(c_pdo[fp - 1U], mv) : 0U;
+}
+
 /* The limit as a number: the limit, or the maximum when there is none. */
 static uint32_t cur_ma(void)
 {
     uint32_t lim = cur_lim();
     return lim ? lim : act_max_ma();
+}
+
+/* DSH while changing: the chosen current as a number, never above what the
+ * source can give at the chosen voltage. */
+static uint32_t e_ma(void)
+{
+    uint32_t mx = max_at(e_mv);
+    return (e_lim == 0U || e_lim > mx) ? mx : e_lim;
+}
+
+static uint8_t dsh_changed(void)
+{
+    return (uint8_t)(e_mv != cur_mv() || e_ma() != cur_ma());
+}
+
+/* 1 = mv can be reached from the contract without leaving the programmable
+ * range, so the output may stay on. */
+static uint8_t same_span(uint32_t mv)
+{
+    uint32_t lo, hi;
+    return (uint8_t)(v_span(neg_mv(), &lo, &hi) && mv >= lo && mv <= hi);
 }
 
 /* What "restore last V/I" stores: the contract exactly as Output_Disable()
@@ -682,11 +710,16 @@ static void UI_DrawStatusBar(uint8_t output_on, float ntc_temp)
     static uint16_t prev_bar_bg = 0xFFFF;
     static uint8_t prev_lock_drawn = 0xFF;  /* track padlock state to avoid flicker */
     static uint8_t prev_timer = 0xFF, prev_tw = 0;   /* shutoff-timer text on screen */
+    /* Text is the slowest thing to draw (tens of ms for this bar): only when
+     * it changed, and once a second in case the panel lost something. */
+    static char     prev_txt[32] = "";
+    static uint32_t prev_txt_t = 0;
     if (bar_bg != prev_bar_bg) {
         LCD_Fill(0, 0, SCREEN_W - 1, STATUSBAR_H - 1, bar_bg);
         prev_bar_bg = bar_bg;
         prev_lock_drawn = 0xFF;  /* force padlock redraw after bg wipe */
         prev_timer = 0xFF;
+        prev_txt[0] = '\0';
     }
 
     /* Text is drawn with matching bgcolor so it overwrites in-place (no flicker).
@@ -700,8 +733,6 @@ static void UI_DrawStatusBar(uint8_t output_on, float ntc_temp)
                            (axxpd_is_pps_active() ? "PPS" : "SPR");
         float v = axxpd_get_negotiated_v();
         float a = axxpd_get_negotiated_a();
-        snprintf(buf, sizeof(buf), "%-3s", output_on ? "ON" : "OFF");
-        LCD_PutStr(DRAW_X, SBAR_TY, buf, FONT_SM, bar_fg, bar_bg);
         /* Padlock icon — only redraw on state change to prevent flicker */
         if (ui_locked != prev_lock_drawn) {
             uint16_t lock_x = DRAW_X + 40;
@@ -725,13 +756,19 @@ static void UI_DrawStatusBar(uint8_t output_on, float ntc_temp)
                 LCD_Fill(DRAW_X + 75, SBAR_TY, SCREEN_W - 1, SBAR_TY + 17, bar_bg);
                 prev_timer = tv;
                 prev_tw = 0;
+                prev_txt[0] = '\0';
             }
             if (axxpd_get_active_pdo_index() == 0U)
                 snprintf(buf, sizeof(buf), "No charger%20s", "");
             else
                 snprintf(buf, sizeof(buf), "%s%s %.1fV %.2fA   ", tv ? "" : "SRC: ",
                          mode, (double)v, (double)a);
-            LCD_PutStr(DRAW_X + 75, SBAR_TY, buf, FONT_SM, bar_fg, bar_bg);
+            if (strcmp(buf, prev_txt) != 0 || (HAL_GetTick() - prev_txt_t) >= 1000U) {
+                strcpy(prev_txt, buf);
+                prev_txt_t = HAL_GetTick();
+                LCD_PutStr(DRAW_X, SBAR_TY, output_on ? "ON " : "OFF", FONT_SM, bar_fg, bar_bg);
+                LCD_PutStr(DRAW_X + 75, SBAR_TY, buf, FONT_SM, bar_fg, bar_bg);
+            }
             if (tv) {
                 snprintf(buf, sizeof(buf), "T:%us", (unsigned)rem);
                 uint8_t w = (uint8_t)text_w(FONT_SM, buf);
@@ -747,17 +784,16 @@ static void UI_DrawStatusBar(uint8_t output_on, float ntc_temp)
 }
 
 /* ------------------------------------------------------------------ */
-/*  HOME screen                                                        */
+/*  DSH screen                                                         */
 /*                                                                     */
 /*  y=37  | 12.4V  (XL, yellow)  |  1.23A  (XL, orange)  |  measured  */
-/*  y=79  |>SET: 12.0V           |  LIM: 3.00A            |  targets   */
+/*  y=79  | SET: 12.0V           |  LIM: 3.00A            |  targets   */
 /*  y=105 | 15.25 W  (LG, green) | CC/CV (SM, blue)       |  power    */
 /*                                                                     */
-/*  A small triangle in the left margin of a SET row marks what - and  */
-/*  + change. A pending voltage is drawn black in a yellow box.        */
-/*  Without a contract both read "--"; without a limit LIM reads "max". */
-/*  "LIM" = current limit: the PPS/AVS constant-current request plus   */
-/*  the OCP trip; on a Fixed contract only the OCP trip.               */
+/*  While changing, the value - and + act on is black in a yellow box.  */
+/*  Without a contract both read "--". The set current is the PPS/AVS   */
+/*  constant-current request plus the OCP trip; on a Fixed contract     */
+/*  only the OCP trip. Without a limit it is the charger's maximum.     */
 /* ------------------------------------------------------------------ */
 #define COL_CURRENT    RGB(255, 100, 40)   /* lighter orange for current readings */
 #define COL_POWER      RGB(90, 220, 90)    /* bright green for power readings */
@@ -765,14 +801,33 @@ static void UI_DrawStatusBar(uint8_t output_on, float ntc_temp)
 #define COL_RIGHT      168                 /* X pixel where the right column (current) begins */
 #define SET_Y          (CONTENT_Y + 42)    /* y of the SET row */
 #define SET_VX         (DRAW_X + 60)       /* value x: after "SET: " (60 px in FONT_MD) */
-#define SET_AX         (COL_RIGHT + 52)    /* value x: after "LIM: " (52 px in FONT_MD) */
+#define SET_AX         (COL_RIGHT + 60)
 #define BAN_Y0         (CONTENT_Y + 66)    /* top of the bottom region */
+
+/* One SET value: repainted only when its text or its box changed. The box is
+ * 2 px taller than the digits above and ends 3 px above the watts row; the
+ * glyph cell is 24 px, so the two rows it paints below the box are blacked
+ * out again. */
+static void set_value(uint16_t x, uint16_t xr, const char *t, char *prev,
+                      uint8_t box, uint8_t *pbox, uint16_t col)
+{
+    if (box == *pbox && strcmp(t, prev) == 0) return;
+    uint16_t x1 = (uint16_t)(x + text_w(FONT_MD, t) + 3U);
+    if (box != *pbox || strlen(t) != strlen(prev)) {
+        LCD_Fill(x - 4, SET_Y - 2, xr, SET_Y + 23, COL_BG);
+        if (box) LCD_Fill(x - 4, SET_Y - 2, x1, SET_Y + 21, COL_YELLOW);
+    }
+    strcpy(prev, t);
+    *pbox = box;
+    LCD_PutStr(x, SET_Y, (char *)t, FONT_MD, box ? COL_BLACK : col, box ? COL_YELLOW : COL_BG);
+    if (box) LCD_Fill(x, SET_Y + 22, x1, SET_Y + 23, COL_BG);
+}
 
 static void UI_DrawDashboard(INA228_Reading_t *r, float ntc_temp, uint8_t output_on)
 {
     char buf[32];
     static char    p_v[FMT_SZ + 2], p_a[FMT_SZ];
-    static uint8_t p_pend, p_ptr, p_slot, s_autostart_banner, cable_warn_shown;
+    static uint8_t p_vbox, p_abox, p_slot, s_autostart_banner, cable_warn_shown;
     uint8_t inv = s_home_inv;
     s_home_inv = 0;
 
@@ -780,7 +835,7 @@ static void UI_DrawDashboard(INA228_Reading_t *r, float ntc_temp, uint8_t output
 
     if (inv) {      /* content was cleared: forget what is on screen */
         p_v[0] = p_a[0] = '\0';
-        p_pend = p_ptr = p_slot = 0xFF;
+        p_vbox = p_abox = p_slot = 0xFF;
         s_autostart_banner = 0;
         cable_warn_shown = 0;
         LCD_PutStr(DRAW_X, SET_Y, "SET: ", FONT_MD, COL_YELLOW, COL_BG);
@@ -793,56 +848,13 @@ static void UI_DrawDashboard(INA228_Reading_t *r, float ntc_temp, uint8_t output
     fmt_3sig(buf, sizeof(buf), r->current_a, "A", " ");
     LCD_PutStr(COL_RIGHT, CONTENT_Y, buf, FONT_XL, COL_CURRENT, COL_BG);
 
-    /* SET voltage: the pending value (yellow box) or the present target.
-     * Redrawn only when the text or the mode changes. The box is 2 px taller
-     * than the digits above and ends 3 px above the watts row; the glyph cell
-     * itself is 24 px, so the two rows it paints below the box are blacked
-     * out again. */
-    {
-        const uint16_t x = SET_VX;
-        if (c_active == 0U) strcpy(buf, "--");
-        else fmt_mv(buf, s_pend ? s_pend_mv : cur_mv());
-        if (s_pend != p_pend || strcmp(buf, p_v) != 0) {
-            uint16_t x1 = (uint16_t)(x + text_w(FONT_MD, buf) + 3U);
-            if (s_pend != p_pend || strlen(buf) != strlen(p_v)) {
-                LCD_Fill(x - 4, SET_Y - 2, COL_RIGHT - 12, SET_Y + 23, COL_BG);
-                if (s_pend) LCD_Fill(x - 4, SET_Y - 2, x1, SET_Y + 21, COL_YELLOW);
-            }
-            strcpy(p_v, buf);
-            p_pend = s_pend;
-            if (s_pend) {
-                LCD_PutStr(x, SET_Y, buf, FONT_MD, COL_BLACK, COL_YELLOW);
-                LCD_Fill(x, SET_Y + 22, x1, SET_Y + 23, COL_BG);
-            } else {
-                LCD_PutStr(x, SET_Y, buf, FONT_MD, COL_YELLOW, COL_BG);
-            }
-        }
-    }
-
-    /* Current limit: the armed limit, "max" when there is none */
-    if (c_active == 0U)       strcpy(buf, "--");
-    else if (cur_lim() == 0U) strcpy(buf, "max");
-    else                      fmt_ma(buf, cur_lim());
-    if (strcmp(buf, p_a) != 0) {
-        if (strlen(buf) != strlen(p_a))
-            LCD_Fill(SET_AX, SET_Y, SCREEN_W - 1, SET_Y + 23, COL_BG);
-        strcpy(p_a, buf);
-        LCD_PutStr(SET_AX, SET_Y, buf, FONT_MD, COL_CURRENT, COL_BG);
-    }
-
-    /* Pointer: which SET row the - and + keys change */
-    {
-        uint8_t ptr = (uint8_t)(s_tgt_i && !s_pend);
-        if (ptr != p_ptr) {
-            uint16_t px = ptr ? (COL_RIGHT - 10) : (DRAW_X - 10);
-            LCD_Fill(DRAW_X - 10, SET_Y + 3, DRAW_X - 4, SET_Y + 15, COL_BG);
-            LCD_Fill(COL_RIGHT - 10, SET_Y + 3, COL_RIGHT - 4, SET_Y + 15, COL_BG);
-            for (uint16_t c = 0; c < 7U; c++)
-                LCD_Fill(px + c, SET_Y + 3 + c, px + c, SET_Y + 15 - c,
-                         ptr ? COL_CURRENT : COL_YELLOW);
-            p_ptr = ptr;
-        }
-    }
+    /* SET row: the values being chosen, else the present ones */
+    if (c_active == 0U) strcpy(buf, "--");
+    else fmt_mv(buf, s_edit ? e_mv : cur_mv());
+    set_value(SET_VX, COL_RIGHT - 6, buf, p_v, (uint8_t)(s_edit && !s_fld), &p_vbox, COL_YELLOW);
+    if (c_active == 0U) strcpy(buf, "--");
+    else fmt_ma(buf, s_edit ? e_ma() : cur_ma());
+    set_value(SET_AX, SCREEN_W - 1, buf, p_a, (uint8_t)(s_edit && s_fld), &p_abox, COL_CURRENT);
 
     /* Bottom region: normally the power + CC/CV + cable-drop readouts, but while
      * a boot autostart is counting down it is REPLACED by the countdown banner.
@@ -874,14 +886,14 @@ static void UI_DrawDashboard(INA228_Reading_t *r, float ntc_temp, uint8_t output
     LCD_PutStr(DRAW_X, CONTENT_Y + 68, buf, FONT_LG, COL_POWER, COL_BG);
 
     /* Mode slot: CV / CC with the output on; "Output goes OFF" (red) when a
-     * pending change would be applied with the output on — it is turned off
-     * first. 0 = empty, 1 = CV, 2 = CC, 3 = warning. */
+     * chosen voltage can only be applied with the output off — it is turned
+     * off first. 0 = empty, 1 = CV, 2 = CC, 3 = warning. */
     {
         uint8_t slot = 0;
         if (output_on) {
             float neg_a = (float)cur_ma() / 1000.0f;
             slot = (r->current_a > 0.1f && neg_a > 0.1f && r->current_a >= neg_a * 0.95f) ? 2U : 1U;
-            if (s_pend) slot = 3U;
+            if (s_edit && e_mv != neg_mv() && !same_span(e_mv)) slot = 3U;
         }
         if (slot != p_slot) {
             LCD_Fill(DRAW_X + 160, CONTENT_Y + 68, SCREEN_W - 1, CONTENT_Y + 85, COL_BG);
@@ -910,7 +922,7 @@ static void UI_DrawDashboard(INA228_Reading_t *r, float ntc_temp, uint8_t output
 
 /* ------------------------------------------------------------------ */
 /*  Graph screen — V/I rolling trace with numeric readouts above       */
-/*  - and + change the time window; no hold action.                    */
+/*  Changing: - and + pick the time window, shown at once.             */
 /* ------------------------------------------------------------------ */
 static void UI_DrawGraph(INA228_Reading_t *r, float ntc_temp, uint8_t output_on)
 {
@@ -918,43 +930,53 @@ static void UI_DrawGraph(INA228_Reading_t *r, float ntc_temp, uint8_t output_on)
 
     UI_DrawStatusBar(output_on, ntc_temp);
 
-    /* Numeric readouts above the plot — update at full 30Hz (cheap text draws).
-     * Trailing spaces overwrite residual chars when value string shrinks. */
+    /* Numeric readouts above the plot, 5 times a second: drawing text on every
+     * pass slowed the scrolling down to half speed. Trailing spaces overwrite
+     * residual chars when the value string shrinks. */
+    static uint32_t text_t = 0;
+    if (s_home_inv || (HAL_GetTick() - text_t) >= 200U) {
+    s_home_inv = 0;
+    text_t = HAL_GetTick();
     fmt_v4sig(buf, sizeof(buf), r->voltage_v, "V", "  ");
     LCD_PutStr(DRAW_X, CONTENT_Y, buf, FONT_MD, COL_YELLOW, COL_BG);
 
     fmt_3sig(buf, sizeof(buf), r->current_a, "A", "  ");
     LCD_PutStr(DRAW_X + 155, CONTENT_Y, buf, FONT_MD, COL_CURRENT, COL_BG);
+    }
 
     /* Graph scrolling is blitted from the sample cadence in the main loop
      * (beat-free 1 px steps). This call is a cheap no-op unless the grid/axes
-     * need a full redraw (screen entry or axis rescale). */
+     * need a full redraw (screen entry or axis rescale) or the window changed.
+     * While changing, the window being chosen is shown; cancel goes back. */
+    Graph_SetWindow(s_edit ? (uint8_t)s_edit_val : Settings_GetGraphWindow());
     Graph_Draw();
 }
 
 /* ------------------------------------------------------------------ */
-/*  LIST screen — presets P1..P5, then every usable PDO                */
+/*  PDO screen — every usable PDO;  PRE screen — presets P1..P5        */
 /*                                                                     */
-/*   P1: PRESET      12.0V  2.00A     yellow; an empty slot is grey    */
 /*  |1:  FIX          5.0V  3.00A     green bar = the entry in use     */
 /*   5:  PPS     3.3-21.0V  5.00A                                      */
+/*   P1: PRESET      12.0V  2.00A     yellow; an empty slot is grey    */
 /*                                                                     */
-/*  - and + move the cursor (wraps on a fresh press only). Hold:       */
-/*  USE the entry / SAVE the present SET V + limit into an empty slot. */
+/*  The cursor only shows while choosing. Hold: USE the entry, or SAVE */
+/*  the present SET V + A into an empty preset.                        */
 /* ------------------------------------------------------------------ */
 #define LIST_ROW_H   20
 #define LIST_VISIBLE 5
 #define LIST_X1      313      /* rows stop short of the scrollbar */
 
-static uint8_t list_total(void) { return (uint8_t)(PRESET_SLOTS + l_n); }
+/* First row and number of rows of the list on the current screen. */
+static uint8_t list_first(void) { return (current_screen == UI_SCREEN_PDOS) ? PRESET_SLOTS : 0U; }
+static uint8_t list_count(void) { return (current_screen == UI_SCREEN_PDOS) ? l_n : PRESET_SLOTS; }
 
-/* Row of the entry in use (cursor seed); row 0 without a contract. */
+/* PDO row of the entry in use (cursor seed); the first one without a contract. */
 static uint8_t list_seed(void)
 {
     for (uint8_t k = 0; k < l_n; k++) {
         if (l_pos[k] == c_active) return (uint8_t)(PRESET_SLOTS + k);
     }
-    return 0;
+    return PRESET_SLOTS;
 }
 
 /* What a hold does on the highlighted row, for the bar's hold cell. */
@@ -983,17 +1005,18 @@ static void UI_DrawList(float ntc_temp, uint8_t output_on)
 {
     UI_DrawStatusBar(output_on, ntc_temp);
 
-    uint8_t total = list_total();
-    if (list_cursor >= total) list_cursor = (uint8_t)(total - 1U);
-    if (list_cursor < list_scroll) list_scroll = list_cursor;
-    if (list_cursor >= list_scroll + LIST_VISIBLE)
-        list_scroll = (uint8_t)(list_cursor - LIST_VISIBLE + 1U);
-    if (list_scroll + LIST_VISIBLE > total)       /* the list got shorter */
-        list_scroll = (uint8_t)(total - LIST_VISIBLE);
+    uint8_t first = list_first(), total = list_count();
+    uint8_t visible = (total < LIST_VISIBLE) ? total : LIST_VISIBLE;
+    uint8_t cur = s_edit ? (uint8_t)(list_cursor - first) : 0xFEU;
+    /* Row to keep in view: the cursor, or while only looking the entry in use */
+    uint8_t show = s_edit ? cur : (first != 0U) ? (uint8_t)(list_seed() - first) : 0U;
+    if (show < list_scroll) list_scroll = show;
+    if (show >= list_scroll + visible) list_scroll = (uint8_t)(show - visible + 1U);
+    if (list_scroll + visible > total) list_scroll = (uint8_t)(total - visible);
 
     /* Everything a row shows goes into the hash: the PDO words, which one is
      * in use, and the preset values. Any change repaints the whole list. */
-    uint32_t hash = c_active;
+    uint32_t hash = c_active + total * 64U;
     for (uint8_t i = 0; i < c_n; i++) hash = hash * 31U + c_pdo[i];
     for (uint8_t i = 0; i < PRESET_SLOTS; i++) {
         if (!Settings_PresetIsEmpty(i)) {
@@ -1003,11 +1026,15 @@ static void UI_DrawList(float ntc_temp, uint8_t output_on)
     }
     uint8_t full = (s_list_prev_cursor == 0xFF || list_scroll != s_list_prev_scroll ||
                     hash != s_list_prev_hash);
+    if (full && visible < LIST_VISIBLE)          /* rows that are no longer there */
+        LCD_Fill(0, CONTENT_Y, SCREEN_W - 1, CONTENT_Y + LIST_VISIBLE * LIST_ROW_H - 1, COL_BG);
+    if (full && total == 0U)
+        LCD_PutStr(DRAW_X, CONTENT_Y, "No charger", FONT_SM, COL_GREY, COL_BG);
 
-    for (uint8_t i = 0; i < LIST_VISIBLE; i++) {
-        uint8_t idx = (uint8_t)(list_scroll + i);
-        uint8_t sel = (idx == list_cursor);
-        if (!full && sel == (idx == s_list_prev_cursor)) continue;
+    for (uint8_t i = 0; i < visible; i++) {
+        uint8_t row = (uint8_t)(list_scroll + i), idx = (uint8_t)(first + row);
+        uint8_t sel = (row == cur);
+        if (!full && sel == (row == s_list_prev_cursor)) continue;
 
         uint16_t y  = (uint16_t)(CONTENT_Y + i * LIST_ROW_H);
         uint16_t bg = sel ? COL_SEL_BG : COL_BG;
@@ -1062,16 +1089,17 @@ static void UI_DrawList(float ntc_temp, uint8_t output_on)
         LCD_PutStr((uint16_t)(180U - text_w(FONT_SM, v)), y + TEXT_VPAD, v, FONT_SM, fg, bg);
         LCD_PutStr((uint16_t)(240U - text_w(FONT_SM, a)), y + TEXT_VPAD, a, FONT_SM, fg, bg);
     }
-    s_list_prev_cursor = list_cursor;
+    s_list_prev_cursor = cur;
     s_list_prev_scroll = list_scroll;
     s_list_prev_hash   = hash;
 
-    ui_draw_scrollbar(total, LIST_VISIBLE, list_scroll, CONTENT_Y, LIST_VISIBLE * LIST_ROW_H);
+    if (total > visible)
+        ui_draw_scrollbar(total, visible, list_scroll, CONTENT_Y, LIST_VISIBLE * LIST_ROW_H);
 }
 
 /* ------------------------------------------------------------------ */
 /*  Energy screen — cumulative Ah/Wh from INA228 hardware accumulators */
-/*  STATS screen: a SELECT hold asks to reset the counters.             */
+/*  A SELECT tap asks to reset the counters (hold = YES).               */
 /*                                                                     */
 /*  y=37  |  12.40V              |  (full width, large font)           */
 /*  y=77  |  1.234A   |  15.25 W |  (two columns: current + power)    */
@@ -1175,7 +1203,7 @@ static void UI_DrawEnergy(INA228_Reading_t *r, float ntc_temp, uint8_t output_on
 }
 
 /* Settings incremental redraw tracking */
-static uint8_t s_set_prev_group = 0xFF, s_set_prev_item = 0xFF;
+static uint8_t s_set_prev_group = 0xFF;
 static uint8_t s_set_prev_level = 0xFF;
 static uint8_t s_set_scroll = 0;
 static uint8_t s_set_prev_adj = 0;              /* previous adjusting_flag state */
@@ -1424,14 +1452,36 @@ static void Tool_DrawSelftest(void)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Settings menu ("menu world": tap = OK, hold = BACK)                */
+/*  Settings menu                                                      */
 /*  A yellow "[ Settings ]" / "[ group ]" title, then 4 rows: the      */
-/*  groups, or the items of the open group.                            */
-/*  A numeric item is edited on a working copy shown black on yellow   */
-/*  (and the bar turns yellow: tap = SAVE, hold = CANCEL).             */
+/*  groups, or the items of the open group, and a last "Back" row.     */
+/*  On the SET screen itself (not entered) no row is highlighted.      */
+/*  A setting is changed on a working copy, black on yellow: hold      */
+/*  saves it, a tap leaves it as it was.                               */
 /* ------------------------------------------------------------------ */
 #define MENU_TITLE_Y  (CONTENT_Y - 2)     /* leaves 4 px between title and first row */
 #define MENU_ROW_Y    (CONTENT_Y + 20)
+
+/* On/off items (and the temperature unit) as opposed to actions. */
+static uint8_t mi_is_bool(uint16_t mi)
+{
+    const MI_Entry *e = Menu_FindMI(mi);
+    return (uint8_t)(e != NULL && e->fi != MI_NO_FLASH);
+}
+
+/* Stored value of a changeable item, and the text for a value of it. */
+static int32_t mi_get(uint16_t mi)
+{
+    return mi_is_bool(mi) ? (int32_t)(Settings_GetBool(Menu_FindMI(mi)->fi) != 0U)
+                          : (int32_t)Settings_GetNumericValue(mi);
+}
+
+static const char *mi_str(uint16_t mi, int32_t v)
+{
+    if (!mi_is_bool(mi)) return Menu_FormatNumeric(mi, v);
+    if (mi == MI_TEMP_UNIT) return v ? "F" : "C";
+    return v ? "YES" : "NO";
+}
 
 static void UI_DrawSettings(float ntc_temp, uint8_t output_on)
 {
@@ -1442,14 +1492,16 @@ static void UI_DrawSettings(float ntc_temp, uint8_t output_on)
     UI_DrawStatusBar(output_on, ntc_temp);
 
     const MenuGroup *grp = &g_menu_groups[settings_group];
-    uint8_t total   = settings_level ? grp->count : g_menu_group_count;
+    uint8_t back    = settings_level ? grp->count : g_menu_group_count;   /* "Back" row */
+    uint8_t total   = (uint8_t)(back + 1U);
     uint8_t visible = 4U;
     uint8_t *scroll = settings_level ? &s_set_scroll : &grp_scroll;
     uint8_t cursor  = settings_level ? settings_item : settings_group;
-    uint8_t prev    = settings_level ? s_set_prev_item : s_set_prev_group;
+    static uint8_t prev = 0xFF;                   /* highlighted row on screen */
     if (visible > total) visible = total;
     if (cursor < *scroll) *scroll = cursor;
     if (cursor >= *scroll + visible) *scroll = (uint8_t)(cursor - visible + 1U);
+    if (!s_in_settings) cursor = 0xFEU;           /* only looking: no highlight */
 
     /* Full content clear when the level or a scroll position changed (or the
      * caches were invalidated) — otherwise only the changed rows repaint. */
@@ -1475,8 +1527,8 @@ static void UI_DrawSettings(float ntc_temp, uint8_t output_on)
         uint16_t y  = (uint16_t)(MENU_ROW_Y + r * row_h);
         uint16_t bg = (sel && !adj) ? COL_SEL_BG : COL_BG;
         LCD_Fill(val_only ? 210 : 0, y, 313, y + row_h - 1, bg);
-        if (!settings_level) {
-            LCD_PutStr(DRAW_X, y + TEXT_VPAD, (char *)g_menu_groups[idx].title, FONT_SM, COL_WHITE, bg);
+        if (!settings_level || idx == back) {
+            LCD_PutStr(DRAW_X, y + TEXT_VPAD, (idx == back) ? "Back" : (char *)g_menu_groups[idx].title, FONT_SM, COL_WHITE, bg);
             continue;
         }
         uint16_t mi = grp->items[idx];
@@ -1485,7 +1537,7 @@ static void UI_DrawSettings(float ntc_temp, uint8_t output_on)
             LCD_PutStr(DRAW_X, y + TEXT_VPAD, (char *)(entry ? entry->name : "?"), FONT_SM, COL_WHITE, bg);
         }
         if (adj) {
-            const char *val = Menu_FormatNumeric(mi, s_edit_val);
+            const char *val = mi_str(mi, s_edit_val);
             LCD_Fill(214, y, (uint16_t)(220U + text_w(FONT_SM, val) + 5U), y + row_h - 1, COL_YELLOW);
             LCD_PutStr(220, y + TEXT_VPAD, (char *)val, FONT_SM, COL_BLACK, COL_YELLOW);
             for (uint16_t c = 0; c < 6U; c++)          /* pointer: this row is being edited */
@@ -1498,7 +1550,7 @@ static void UI_DrawSettings(float ntc_temp, uint8_t output_on)
     ui_draw_scrollbar(total, visible, *scroll, MENU_ROW_Y, visible * row_h);
 
     s_set_prev_group  = settings_group;
-    s_set_prev_item   = settings_item;
+    prev              = cursor;
     s_set_prev_level  = settings_level;
     s_set_prev_scroll = s_set_scroll;
     s_grp_prev_scroll = grp_scroll;
@@ -1507,36 +1559,19 @@ static void UI_DrawSettings(float ntc_temp, uint8_t output_on)
     s_set_dirty       = 0;
 }
 
-/* SET screen: read-only preview of four settings; a hold opens the menu. */
-static void UI_DrawSetPreview(float ntc_temp, uint8_t output_on)
-{
-    static const uint16_t items[4] = { MI_OCP_LIMIT, MI_OVP_LIMIT, MI_BUZZER_ENABLED, MI_POWER_ON_BOOT };
-    char buf[16];
-
-    UI_DrawStatusBar(output_on, ntc_temp);
-    LCD_PutStr(DRAW_X, MENU_TITLE_Y, "[ Settings ]", FONT_SM, COL_YELLOW, COL_BG);
-    for (uint8_t i = 0; i < 4U; i++) {
-        uint16_t y = (uint16_t)(MENU_ROW_Y + i * 20U + TEXT_VPAD);
-        const MI_Entry *entry = Menu_FindMI(items[i]);
-        LCD_PutStr(DRAW_X, y, (char *)(entry ? entry->name : "?"), FONT_SM, COL_WHITE, COL_BG);
-        snprintf(buf, sizeof(buf), "%-9s", Menu_GetValueStr(items[i]));
-        LCD_PutStr(220, y, buf, FONT_SM, COL_YELLOW, COL_BG);
-    }
-}
-
 /* Confirm dialog for the destructive actions and the self-test:
  * hold = YES, tap = NO. */
 static void UI_DrawDialog(void)
 {
     static const char * const ask[] = { "", "Load defaults?", "Save and reboot?",
-                                        "Clear presets?", "Reset statistics?",
+                                        "Clear presets?", "Reset counters?",
                                         "Run self-test?" };
     static const char * const what[] = { "", "All settings back to factory values.",
                                          "The output turns off first.",
                                          "All five presets are erased.",
                                          "Charge, energy, time and peaks.",
                                          "Output turns ON, up to max V." };
-    LCD_PutStr(DRAW_X, MENU_TITLE_Y, (s_dlg == DLG_STATS) ? "[ Stats ]" :
+    LCD_PutStr(DRAW_X, MENU_TITLE_Y, (s_dlg == DLG_STATS) ? "[ Energy ]" :
                (s_dlg == DLG_SELFTEST) ? "[ Tools ]" : "[ System ]",
                FONT_SM, COL_YELLOW, COL_BG);
     LCD_PutStr(DRAW_X, CONTENT_Y + 30, (char *)ask[s_dlg], FONT_MD, COL_WHITE, COL_BG);
@@ -1547,11 +1582,10 @@ static void UI_DrawDialog(void)
 /* ------------------------------------------------------------------ */
 /*  Bottom bar — y=142..171                                            */
 /*                                                                     */
-/*  Normal:   [SCREEN] . . . . .   | hold: ACTION |                    */
-/*            screen name tab + 5 position dots; the right cell sits   */
-/*            above the SELECT key and names what a HOLD does there.   */
-/*  Pending:  yellow, "NOT SENT"   | hold: APPLY  |                    */
-/*  Menus:    "tap: OK"            | hold: BACK   |                    */
+/*  Browsing: [DSH] PDO  GRP  PRE  NRG  SET                            */
+/*  Changing: yellow, what a tap does | hold: APPLY |                  */
+/*  Menus:    grey, what a tap does   | -/+: move   |                  */
+/*  The right cell sits above the SELECT key.                          */
 /*  Message:  the whole bar, black with a coloured stripe + text.      */
 /*                                                                     */
 /*  While SELECT is held the cell fills left to right (starts 120 ms   */
@@ -1565,11 +1599,20 @@ static void UI_DrawDialog(void)
 #define HOLD_W     (SCREEN_W - HOLD_X)   /* 144 px */
 #define HOLD_TX    (HOLD_X + 6)          /* "hold:" text x */
 #define HOLD_AX     (HOLD_TX + 44)        /* action text x: after "hold: " (44 px in FONT_SM) */
-#define DOTS_X     88                    /* fixed, so the dots never jump */
+#define NAV_TY     (NAVBAR_Y + 3)        /* tab text y */
 
-enum { BAR_NAV = 0, BAR_PEND, BAR_MODAL, BAR_MSG };
+enum { BAR_NAV = 0, BAR_EDIT, BAR_MODAL, BAR_MSG };
 
-static const char * const tab_names[UI_SCREEN_COUNT] = { "HOME", "LIST", "GRAPH", "STATS", "SET" };
+/* One tab: "[GRP]" for the current screen, " GRP " otherwise. */
+static void nav_tab(uint8_t i, uint8_t cur)
+{
+    static const char * const names[UI_SCREEN_COUNT] = { "DSH", "PDO", "GRP", "PRE", "NRG", "SET" };
+    char b[8];
+    uint16_t x = (uint16_t)(DRAW_X + i * 50U);
+    snprintf(b, sizeof(b), cur ? "[%s]" : " %s ", names[i]);
+    LCD_Fill(x, NAV_TY, x + 49, NAV_TY + 17, NAVBAR_BG);
+    LCD_PutStr(x, NAV_TY, b, FONT_SM, COL_WHITE, NAVBAR_BG);
+}
 
 /* Fill [xa..xb] of the hold cell's text band, clipped to [l..r]. */
 static void bar_band(uint16_t xa, uint16_t xb, uint16_t l, uint16_t r)
@@ -1646,61 +1689,59 @@ static void bar_hold_fill(const char *hold, uint16_t p0, uint16_t p1)
 static void UI_DrawBar(uint32_t now)
 {
     static uint8_t  p_kind = 0xFF, p_seq = 0, p_scr = 0xFF, p_raw = 0;
-    static const char *p_left = NULL;
-    static char     p_hold[12] = "";
+    static char     p_left[24] = "", p_hold[12] = "";
     static uint16_t p_fill = 0;
 
     uint8_t kind = BAR_NAV, raw = 0;
-    const char *left = NULL;
-    char hold[12] = "";
+    char left[24] = "", hold[12] = "";
 
     if (s_msg_life != 0U) {
         kind = BAR_MSG;
     } else if (UI_FaultActive()) {
-        kind = BAR_MODAL; left = "tap: clear";
+        kind = BAR_MODAL; strcpy(left, "click: clear");
     } else if (ui_locked) {
-        /* normal bar, no hold action */
+        /* tabs only */
     } else if (s_dlg != DLG_NONE) {
-        kind = BAR_MODAL; left = "tap: NO"; strcpy(hold, "YES");
+        kind = BAR_MODAL; strcpy(left, "click: NO"); strcpy(hold, "YES");
     } else if (tool_active != TOOL_NONE) {
-        kind = BAR_MODAL; left = "TOOLS"; strcpy(hold, "BACK");
+        kind = BAR_MODAL; strcpy(left, "click: BACK"); raw = 1; strcpy(hold, "-/+: scroll");
     } else if (s_in_settings && settings_adjusting_flag) {
-        /* editing a value: second cue, same yellow as a pending change */
-        kind = BAR_PEND; left = "tap: SAVE"; strcpy(hold, "CANCEL");
+        kind = BAR_EDIT; strcpy(left, "click: CANCEL"); strcpy(hold, "SAVE");
     } else if (s_in_settings) {
-        kind = BAR_MODAL; left = "tap: OK"; strcpy(hold, "BACK");
-    } else if (s_pend) {
-        kind = BAR_PEND;
-        left = s_hint ? "tap again: cancel" : "NOT SENT";
+        const MenuGroup *g = &g_menu_groups[settings_group];
+        kind = BAR_MODAL; raw = 1;
+        if (settings_level ? (settings_item >= g->count) : (settings_group >= g_menu_group_count)) {
+            strcpy(left, "click: BACK");
+        } else if (!settings_level) {
+            strcpy(left, "click: OPEN");
+        } else {
+            uint16_t mi = g->items[settings_item];      /* note: 0 is a valid id */
+            strcpy(left, (Menu_IsNumeric(mi) || mi_is_bool(mi)) ? "click: CHANGE" : "click: OK");
+        }
+        strcpy(hold, "-/+: move");
+    } else if (s_edit) {
+        kind = BAR_EDIT;
+        strcpy(left, "click: CANCEL");
         strcpy(hold, "APPLY");
-    } else {
-        switch (current_screen) {
-        case UI_SCREEN_DASHBOARD: strcpy(hold, s_tgt_i ? "SET V" : "SET A"); break;
-        case UI_SCREEN_LIST:      list_hold_label(hold, sizeof(hold), &raw);  break;
-        case UI_SCREEN_STATS:     strcpy(hold, "RESET");                      break;
-        case UI_SCREEN_SETTINGS:  strcpy(hold, "OPEN");                       break;
-        default:                  /* GRAPH: no hold action; say what - and + do */
-            raw = 1; strcpy(hold, "-/+: window");
-            break;
+        if (current_screen == UI_SCREEN_DASHBOARD) {
+            if (!s_fld) strcpy(left, "click: SET A");
+        } else if (current_screen != UI_SCREEN_GRAPH) {
+            list_hold_label(hold, sizeof(hold), &raw);
         }
     }
 
-    /* Hold fill: from the time SELECT has been down, or the short "nudge"
-     * that points at hold: APPLY after a first tap while pending. */
+    /* Hold fill: from the time SELECT has been down */
     uint16_t fill = 0;
     if (kind != BAR_MSG && hold[0] != '\0' && !raw) {
         if (s_sel_ok && s_sel_ctx == s_ctx && Buttons_SelDown()) {
             uint32_t held = now - s_sel_tick;
             if (held > 120U) fill = (uint16_t)((held - 120U) * HOLD_W / 480U);
-        } else if (s_pend && !s_in_settings && s_hint && (now - s_hint_tick) < 300U) {
-            fill = (uint16_t)((now - s_hint_tick) * 48U / 300U);
         }
         if (fill > HOLD_W) fill = HOLD_W;
     }
 
-    uint8_t full = (kind != p_kind) || (left != p_left) ||
-                   (kind == BAR_MSG && s_msg_seq != p_seq) ||
-                   (kind == BAR_NAV && (uint8_t)current_screen != p_scr);
+    uint8_t full = (kind != p_kind) || strcmp(left, p_left) != 0 ||
+                   (kind == BAR_MSG && s_msg_seq != p_seq);
     if (full) {
         if (kind == BAR_MSG) {
             LCD_Fill(0, NAVBAR_Y, SCREEN_W - 1, NAVBAR_Y, NAVBAR_BG);   /* 1 px rule */
@@ -1708,26 +1749,18 @@ static void UI_DrawBar(uint32_t now)
             LCD_Fill(5, NAVBAR_Y + 1, SCREEN_W - 1, SCREEN_H - 1, COL_BG);
             LCD_PutStr(DRAW_X, BAR_TY, s_msg, FONT_SM, s_msg_col, COL_BG);
         } else {
-            uint16_t bg = (kind == BAR_PEND) ? COL_YELLOW : NAVBAR_BG;
-            LCD_Fill(0, NAVBAR_Y, HOLD_X - 1, SCREEN_H - 1, bg);
-            if (kind == BAR_NAV) {
-                const char *name = tab_names[current_screen];
-                LCD_Fill(5, NAVBAR_Y + 5, (uint16_t)(5U + text_w(FONT_SM, name) + 9U),
-                         NAVBAR_Y + 25, COL_WHITE);
-                LCD_PutStr(10, BAR_TY, (char *)name, FONT_SM, COL_BLACK, COL_WHITE);
-                for (uint8_t i = 0; i < UI_SCREEN_COUNT; i++) {
-                    uint16_t x = (uint16_t)(DOTS_X + i * 15U);
-                    LCD_Fill(x, NAVBAR_Y + 11, x + 9, NAVBAR_Y + 20, COL_WHITE);
-                    if (i != (uint8_t)current_screen)      /* hollow = not here */
-                        LCD_Fill(x + 1, NAVBAR_Y + 12, x + 8, NAVBAR_Y + 19, NAVBAR_BG);
-                }
-            } else if (left != NULL) {
-                LCD_PutStr(DRAW_X, BAR_TY, (char *)left, FONT_SM,
-                           (kind == BAR_PEND) ? COL_BLACK : COL_WHITE, bg);
-            }
+            uint16_t bg = (kind == BAR_EDIT) ? COL_YELLOW : NAVBAR_BG;
+            LCD_Fill(0, NAVBAR_Y, (kind == BAR_NAV) ? (SCREEN_W - 1) : (HOLD_X - 1), SCREEN_H - 1, bg);
+            LCD_PutStr(DRAW_X, BAR_TY, left, FONT_SM, (kind == BAR_EDIT) ? COL_BLACK : COL_WHITE, bg);
         }
     }
-    if (kind != BAR_MSG) {
+    if (kind == BAR_NAV) {          /* only the tabs that changed */
+        for (uint8_t i = 0; i < UI_SCREEN_COUNT; i++) {
+            uint8_t cur = (uint8_t)(i == (uint8_t)current_screen);
+            if (full || cur != (uint8_t)(i == p_scr)) nav_tab(i, cur);
+        }
+    }
+    if (kind == BAR_EDIT || kind == BAR_MODAL) {
         if (full || raw != p_raw || fill < p_fill || strcmp(hold, p_hold) != 0) {
             bar_hold_draw(hold, raw);
             p_fill = 0;
@@ -1737,7 +1770,7 @@ static void UI_DrawBar(uint32_t now)
             p_fill = fill;
         }
     }
-    p_kind = kind; p_left = left; p_seq = s_msg_seq; p_raw = raw;
+    p_kind = kind; strcpy(p_left, left); p_seq = s_msg_seq; p_raw = raw;
     p_scr = (uint8_t)current_screen;
     strcpy(p_hold, hold);
 }
@@ -1750,20 +1783,28 @@ static void ui_goto(UIScreen_t s)
 {
     current_screen = s;
     s_in_settings  = 0;
-    s_tgt_i        = 0;                 /* - and + are back on volts when HOME is left */
-    list_build();
-    list_cursor    = list_seed();       /* LIST opens on the entry in use */
-    s_list_tick    = HAL_GetTick();
+    settings_level = settings_group = settings_item = 0;
+    s_edit         = 0;
 }
 
-/* Drop a pending change and tell the user why. */
-static void pend_cancel(const char *why, uint32_t life_ms)
+/* Stop changing without applying anything. why != NULL: say so. */
+static void edit_leave(const char *why)
 {
-    s_pend = 0;
-    s_hint = 0;
+    s_edit = 0;
+    settings_adjusting_flag = 0;
     s_ctx++;
-    s_guard_tick = HAL_GetTick();
-    ui_msg(why, COL_YELLOW, life_ms);
+    if (why != NULL) ui_msg(why, COL_YELLOW, 1500U);
+}
+
+/* Is there a chosen value that leaving would throw away? */
+static uint8_t edit_dirty(void)
+{
+    if (settings_adjusting_flag)
+        return (uint8_t)(s_edit_val != mi_get(g_menu_groups[settings_group].items[settings_item]));
+    if (!s_edit) return 0;
+    if (current_screen == UI_SCREEN_DASHBOARD) return dsh_changed();
+    if (current_screen == UI_SCREEN_GRAPH) return (uint8_t)(s_edit_val != mi_get(MI_GRAPH_WINDOW));
+    return 0;                       /* lists: only a cursor moved */
 }
 
 /* The front panel just made a power request. */
@@ -1788,21 +1829,26 @@ static void ui_repin(void)
     s_block_tick = HAL_GetTick();
 }
 
-/* Drop everything half-done: pending change, unsent live step, negotiation
- * watch, numeric edit, confirm dialog, chord-undo snapshot, delayed graph
- * window change. A SELECT that is down stops counting. A request that is
- * still in flight is taken back (re-pin) and blocks ON until it has settled. */
+/* "Setting 12.0V..." / "Negotiating..." must not outlive the change they report. */
+static void setting_msg_end(void)
+{
+    if (strncmp(s_msg, "Setting ", 8) == 0 || strncmp(s_msg, "Negot", 5) == 0) s_msg_life = 0;
+}
+
+/* Drop everything half-done: a change being made, an unsent step, negotiation
+ * watch, confirm dialog, chord-undo snapshot. A SELECT that is down stops
+ * counting. A request that is still in flight is taken back (re-pin) and
+ * blocks ON until it has settled. */
 static void ui_abort_all(void)
 {
     if (s_neg || s_live_infl) ui_repin();
-    s_pend = 0;
-    s_hint = 0;
+    setting_msg_end();
+    s_edit = 0;
     s_live = s_live_dirty = s_live_infl = 0;
     s_neg  = 0;
     s_dlg  = DLG_NONE;
     settings_adjusting_flag = 0;
     s_undo_ok = 0;
-    s_gw_dir = 0;
     s_ctx++;
 }
 
@@ -1820,6 +1866,37 @@ static void tool_close(void)
     st_running  = 0;
 }
 
+/* DSH hold: apply the chosen voltage and current. Inside the programmable
+ * range in use (or when only the current changes) the output stays as it is
+ * and live_service takes the voltage there; anything else is a jump, for
+ * which ui_request turns the output off first. */
+static void ui_request(uint32_t mv, uint32_t ma, uint8_t pos, const VRange_t *r, uint8_t by_pos);
+static void dsh_apply(uint32_t now)
+{
+    uint32_t mv = e_mv, lim = (e_ma() >= max_at(e_mv)) ? 0U : e_lim;
+    uint8_t changed = dsh_changed();
+    uint8_t on = (uint8_t)(g_output_enabled || Ocp_RetryPending());
+
+    edit_leave(NULL);
+    s_guard_tick = now;
+    if (!changed) return;
+    if (mv != cur_mv() && !(on && same_span(mv))) {
+        ui_request(mv, lim, fix_pos(mv), rng_for(mv), 0);
+        return;
+    }
+    if (!s_live) s_live_infl = 0;
+    s_my_seq = axxpd_trigger_seq();     /* a request by anyone else from now on ends it */
+    s_live_lim0 = axxpd_get_cc_limit();
+    s_live_landed = 0;
+    s_live = s_live_dirty = s_live_ann = 1;
+    s_live_mv = mv;
+    s_live_lim = lim;
+    s_live_touch = now;
+    char v[FMT_SZ];
+    snprintf(s_msg, sizeof(s_msg), "Setting %s...", fmt_mv(v, mv));
+    ui_msg(NULL, COL_YELLOW, 60000U);
+}
+
 /* Runs at the top of UI_Update and UI_HandleButton: refresh the caps
  * snapshot and react to things that happen behind the UI's back. */
 static void ui_sync(void)
@@ -1833,13 +1910,17 @@ static void ui_sync(void)
     if (fa && !s_fault_prev) ui_abort_all();
     s_fault_prev = fa;
 
-    /* Contract lost or new source capabilities: a pending value was chosen
-     * from the old list, so it is discarded; unsent live steps are dropped. */
+    /* Contract lost or new source capabilities: a voltage or PDO being chosen
+     * comes from the old list, so it is discarded; unsent steps are dropped. */
     caps_scan();
     uint32_t hash = c_n;
     for (uint8_t i = 0; i < c_n; i++) hash = hash * 31U + c_pdo[i];
     if (hash != s_caps_hash || (c_active == 0U && s_had_contract)) {
-        if (s_pend) pend_cancel("Cancelled - charger reset", 3000U);
+        setting_msg_end();
+        if (s_edit && (current_screen == UI_SCREEN_DASHBOARD || current_screen == UI_SCREEN_PDOS)) {
+            edit_leave("Cancelled - charger reset");
+            s_msg_life = 3000U;
+        }
         s_live = s_live_dirty = s_live_infl = 0;
     }
     s_caps_hash = hash;
@@ -1847,42 +1928,16 @@ static void ui_sync(void)
     list_build();
 }
 
-/* A live step was made: (re)start the trailing-edge send timer. A fresh
- * press waits out the whole 400 ms chord window before anything is sent (the
- * SET row shows the step at once), so the first key of a - and + chord never
- * reaches the charger; a repeat is only paced by the sender. */
-static void live_touch(uint32_t now, uint8_t rep)
-{
-    if (!s_live) {
-        s_live_mv = neg_mv();
-        s_live_lim = cur_lim();
-        s_live = 1;
-        s_live_infl = 0;
-    }
-    /* A fresh press always pushes the send out 400 ms (the chord window), even
-     * when an earlier step is still waiting — otherwise a second quick tap
-     * rode on the first tap's deadline and a chord on it left one step sent. */
-    if (!rep) {
-        s_live_dirty = 1;
-        s_live_due = now + 400U;
-    } else if (!s_live_dirty) {
-        s_live_dirty = 1;
-        s_live_due = now;
-    }
-    s_live_touch = now;
-}
-
-/* Protection-suppression window for a small live step inside the APDO in
- * use: just the source's own transition (PPS steps settle in < 25 ms, AVS is
+/* Protection-suppression window for a small step inside the APDO in use: just the source's own transition (PPS steps settle in < 25 ms, AVS is
  * slower). These short windows are not chained/capped (see
- * axxpd_transition_suppress), so a held ramp behaves the same throughout. */
+ * axxpd_transition_suppress), so a long ramp behaves the same throughout. */
 #define LIVE_SUPPRESS_PPS_MS  80U
 #define LIVE_SUPPRESS_AVS_MS  100U
 
-/* Send the latest live target. Voltage: as the APDO that covers it (never a
+/* Send the target. Voltage: as the APDO that covers it (never a
  * Fixed PDO). With the output on, one request moves the voltage by at most
- * 0.5 V: if the target is further away (repeats piled up behind a stalled
- * request) it is approached in several requests. The current limit is
+ * 0.5 V: a target further away is approached in several requests, with the
+ * protection active all the way. The current limit is
  * re-applied afterwards (every power request clears it). On a Fixed contract
  * with the voltage unchanged only the limit is set — no PD request. */
 static void live_send(uint32_t now)
@@ -1892,10 +1947,16 @@ static void live_send(uint32_t now)
     uint8_t  act_kind = pdo_kind(act);
 
     if (g_output_enabled || Ocp_RetryPending()) {
-        if (tgt > nv + 500U)      { tgt = nv + 500U; s_live_dirty = 1; }
-        else if (tgt + 500U < nv) { tgt = nv - 500U; s_live_dirty = 1; }
+        /* whole 100 mV: an AVS request has no finer resolution */
+        if (tgt > nv + 500U)      { tgt = (nv + 500U) / 100U * 100U; s_live_dirty = 1; }
+        else if (tgt + 500U < nv) { tgt = (nv - 500U + 99U) / 100U * 100U; s_live_dirty = 1; }
     }
     const VRange_t *r = rng_for(tgt);
+    if (r == NULL && tgt != nv) {       /* no range leads there any more */
+        s_live = s_live_dirty = 0;
+        setting_msg_end();
+        return;
+    }
 
     if (r != NULL && (act_kind != 0U || tgt != nv)) {
         mx = pdo_max_ma(r->pdo, tgt);
@@ -1908,69 +1969,74 @@ static void live_send(uint32_t now)
             Boot_PdoRequestCancel();     /* a user step beats the boot-PDO retry */
             axxpd_request_apdo(r->avs, 0, tgt, ma, sup);
             req_mark();
-            s_live_req_mv = tgt;
             s_live_infl = 1;
             s_live_sent = now;
-            s_undo_ok = 0;              /* it is out: no chord undo of this step */
         }
     } else {
         mx = pdo_max_ma(act, nv);
         if (ma >= mx) ma = 0;
     }
-    if (ma != axxpd_get_cc_limit()) s_undo_ok = 0;
-    s_live_lim = ma;
+    /* Only for this step: on the way, a step whose maximum is lower must not
+     * erase the limit chosen for the target. */
     axxpd_set_cc_limit(ma);
     s_live_touch = now;
 }
 
-/* Live-step sender, every frame. First send 400 ms after a fresh press; after
- * that only once the previous request shows in the contract and >= 250 ms
- * after the last send — always with the latest target. 1.5 s after the last
- * activity the SET row goes back to showing the contract and the values are
- * queued for the "restore last V/I" save (deferred, no flash write here).
+/* Sender, every frame: the next request goes out once the previous one shows
+ * in the contract and >= 250 ms after it. Then "Applied"; 1.5 s later the SET
+ * row goes back to showing the contract and the values are queued for the
+ * "restore last V/I" save (deferred, no flash write here).
  *
  * A request the contract still does not show after 1.5 s was rejected (or the
- * source is stuck): the live change is given up — SET snaps back to the
- * contract, the trigger is re-pinned so the refused voltage cannot land
- * later, the bar says so, and a key that is still held stops repeating. */
+ * source is stuck): the change is given up — SET snaps back to the contract,
+ * the trigger is re-pinned so the refused voltage cannot land later, and the
+ * bar says so. */
 static void live_service(uint32_t now)
 {
     if (!s_live) return;
     if (c_active == 0U) { s_live = s_live_dirty = s_live_infl = 0; return; }
+    if (axxpd_trigger_seq() != s_my_seq) {
+        /* Somebody else (CLI, sequencer) has requested since: theirs wins. */
+        s_live = s_live_dirty = s_live_infl = 0;
+        setting_msg_end();
+        return;
+    }
     if (s_live_infl) {
         if (axxpd_request_done()) {
             s_live_infl = 0;
+            s_live_landed = 1;
         } else if ((now - s_live_sent) >= 1500U) {
-            uint32_t nv = neg_mv();
-            s_live_infl = 0;
-            if (nv != s_live_req_mv) {
-                char v[FMT_SZ];
-                ui_repin();
-                s_live = s_live_dirty = 0;
-                s_undo_ok = 0;
-                s_rep_block = 1;
-                snprintf(s_msg, sizeof(s_msg), "Rejected - now %s", fmt_mv(v, nv));
-                ui_msg(NULL, COL_RED, 3000U);
-                Buzzer_Warn();
-                return;
-            }
+            char v[FMT_SZ];
+            uint32_t lim = s_live_landed ? axxpd_get_cc_limit() : s_live_lim0;
+            ui_repin();
+            axxpd_set_cc_limit(lim);
+            s_live = s_live_dirty = s_live_infl = 0;
+            snprintf(s_msg, sizeof(s_msg), "Rejected - now %s", fmt_mv(v, neg_mv()));
+            ui_msg(NULL, COL_RED, 3000U);
+            Buzzer_Warn();
+            return;
         }
     }
     if (s_live_dirty) {
-        if ((int32_t)(now - s_live_due) >= 0 && !s_live_infl &&
-            (now - s_live_sent) >= 250U) {
+        if (!s_live_infl && (now - s_live_sent) >= 250U) {
             s_live_dirty = 0;
             live_send(now);
         }
+    } else if (!s_live_infl && s_live_ann) {
+        char v[FMT_SZ], a[FMT_SZ];
+        s_live_ann = 0;
+        s_live_touch = now;
+        snprintf(s_msg, sizeof(s_msg), "Applied %s %s", fmt_mv(v, neg_mv()), fmt_ma(a, cur_ma()));
+        ui_msg(NULL, COL_GREEN, 2000U);
     } else if (!s_live_infl && (now - s_live_touch) >= 1500U) {
         s_live = 0;
         save_last();
     }
 }
 
-/* A consequential request (pending APPLY, LIST USE): with the output on and
+/* A consequential request (DSH apply, PDO / PRE use): with the output on and
  * the voltage about to change, the output is turned OFF first. Then request,
- * go to HOME and watch the negotiation (see UI_Update).
+ * go to DSH and watch the negotiation (see UI_Update).
  *   r != NULL : as that programmable range's kind; by_pos pins the exact APDO
  *   else      : the Fixed PDO at position pos
  * ma = current limit to keep (0 = none; one at or above the PDO's maximum
@@ -1980,6 +2046,10 @@ static void ui_request(uint32_t mv, uint32_t ma, uint8_t pos, const VRange_t *r,
     uint32_t mx;
 
     ui_abort_all();
+    if (r == NULL && pos == 0U) {       /* nothing on this charger has it */
+        ui_msg("Not available on this charger", COL_YELLOW, 2500U);
+        return;
+    }
     s_neg_off = 0;
     if ((g_output_enabled || Ocp_RetryPending()) && mv != neg_mv()) {
         Output_Disable();
@@ -2043,9 +2113,10 @@ static void dlg_close(uint8_t yes)
             Energy_SessionReset();
         }
         Buzzer_Confirm();
-        ui_msg("Statistics reset", COL_GREEN, 2000U);
+        ui_msg("Counters reset", COL_GREEN, 2000U);
         break;
     case DLG_SELFTEST:
+        ui_abort_all();                 /* a voltage change still under way ends here */
         tool_active  = TOOL_SELFTEST;   /* UI_ToolTick builds the plan and runs it */
         tool_scroll  = 0;
         st_running   = 1;
@@ -2074,7 +2145,7 @@ void UI_Init(void)
 }
 
 /** Main UI draw loop — called from main loop at ~30Hz.
- *  Runs the UI timers (messages, pending timeout, negotiation watch, live
+ *  Runs the UI timers (messages, idle timeout, negotiation watch, step
  *  sender), handles view changes and the fault overlay, and delegates to the
  *  per-screen draw function and the bottom bar. */
 void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
@@ -2104,13 +2175,14 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
      * in a stalled main loop) must not leave the hold fill armed. */
     if (s_sel_ok && (now - s_sel_tick) > 700U) s_sel_ok = 0;
 
-    /* Pending change: a timeout never applies. 10 s idle (frozen while a key
-     * is down) cancels it. */
-    if (s_pend) {
-        if (Buttons_AnyDown()) s_pend_tick = now;
-        else if ((now - s_pend_tick) >= 10000U) pend_cancel("Cancelled", 1500U);
+    /* Changing: a timeout never applies. 10 s without a key leaves. */
+    if (s_edit || settings_adjusting_flag) {
+        if (Buttons_AnyDown()) s_edit_tick = now;
+        else if ((now - s_edit_tick) >= 10000U) {
+            s_guard_tick = now;
+            edit_leave(edit_dirty() ? "Not changed" : NULL);
+        }
     }
-    if (s_hint && (now - s_hint_tick) >= 2000U) s_hint = 0;
 
     /* Applied request: "Applied" (and the ON key) only once the contract
      * shows it, the source has sent PS_RDY (the contract itself changes at
@@ -2164,9 +2236,8 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
 
     /* A PPS contract below its APDO's maximum current with no limit armed,
      * requested by the front panel or by the boot "restore last V/I": arm
-     * it, so the number LIM shows is always the one protection uses. A
-     * contract the CLI set up is left as the CLI armed it (LIM reads "max"
-     * unless setpps V I armed its own limit). */
+     * it, so the set current shown is always the one protection uses. A
+     * contract the CLI set up is left as the CLI armed it. */
     if (s_mine && !s_live && !s_neg && c_active != 0U && axxpd_get_cc_limit() == 0U &&
         pdo_kind(c_pdo[c_active - 1U]) == 1U && axxpd_pd_ready()) {
         uint32_t ma = neg_ma();
@@ -2174,25 +2245,6 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
     }
 
     if (s_dlg != DLG_NONE && (now - s_dlg_tick) >= 10000U) dlg_close(0);
-
-    /* LIST: after 10 s without a key the cursor goes back to the entry in
-     * use — never under a finger, and a hold in progress does not survive it. */
-    if (current_screen == UI_SCREEN_LIST && !Buttons_AnyDown() &&
-        (now - s_list_tick) >= 10000U) {
-        uint8_t seed = list_seed();
-        if (seed != list_cursor) { list_cursor = seed; s_ctx++; }
-        s_list_tick = now;
-    }
-
-    /* GRAPH: apply a window change once the chord window has passed.
-     * Time window 5 / 10 / 30 / 60 s; the trace restarts at the new scale. */
-    if (s_gw_dir != 0 && (now - s_gw_tick) >= 400U) {
-        Settings_SetNumeric(MI_GRAPH_WINDOW, s_gw_dir);
-        s_gw_dir = 0;
-        Graph_Init();
-        snprintf(s_msg, sizeof(s_msg), "Window %s", Menu_GetValueStr(MI_GRAPH_WINDOW));
-        ui_msg(NULL, COL_YELLOW, 1500U);
-    }
 
     /* View change: instant clear, no animation, and EVERY redraw cache is
      * reset so the first frame of the new view draws in full. Suppressed
@@ -2296,15 +2348,15 @@ void UI_Update(INA228_Reading_t *reading, float ntc_temp, uint8_t output_on)
                 }
                 tool_drawn = 1;
             }
-        } else if (s_in_settings) {
+        } else if (current_screen == UI_SCREEN_SETTINGS) {
             UI_DrawSettings(ntc_temp, output_on);
         } else {
             switch (current_screen) {
             case UI_SCREEN_DASHBOARD: UI_DrawDashboard(reading, ntc_temp, output_on); break;
-            case UI_SCREEN_LIST:      UI_DrawList(ntc_temp, output_on);               break;
+            case UI_SCREEN_PDOS:
+            case UI_SCREEN_PRESETS:   UI_DrawList(ntc_temp, output_on);               break;
             case UI_SCREEN_GRAPH:     UI_DrawGraph(reading, ntc_temp, output_on);     break;
-            case UI_SCREEN_STATS:     UI_DrawEnergy(reading, ntc_temp, output_on);    break;
-            case UI_SCREEN_SETTINGS:  UI_DrawSetPreview(ntc_temp, output_on);         break;
+            case UI_SCREEN_ENERGY:    UI_DrawEnergy(reading, ntc_temp, output_on);    break;
             default: break;
             }
         }
@@ -2330,36 +2382,18 @@ static void cursor_move(uint8_t *cur, uint8_t total, int dir, uint8_t rep)
     }
 }
 
-/* "max 11.0V: press + for 12.0V" when a repeat stops at the edge of a range,
- * "max 21.0V" at the very end. */
-static void edge_msg(uint32_t at, int dir, uint32_t next)
+/* DSH, changing: - and + step the chosen value (dir = +1 / -1, rep =
+ * auto-repeat). Nothing is sent. Held for ~1.5 s (400 ms delay + 9 repeats at
+ * 125 ms) the steps grow from 0.1 V / 0.05 A to 1 V / 0.5 A. */
+static void dsh_step(int dir, uint8_t rep)
 {
-    char a[FMT_SZ], b[FMT_SZ];
-    int n = snprintf(s_msg, sizeof(s_msg), "%s %s", (dir > 0) ? "max" : "min", fmt_mv(a, at));
-    if (next != 0U)
-        snprintf(s_msg + n, sizeof(s_msg) - (size_t)n, ": press %c for %s",
-                 (dir > 0) ? '+' : '-', fmt_mv(b, next));
-    ui_msg(NULL, COL_YELLOW, 2000U);
-}
-
-/* HOME: - and + step the target (dir = +1 / -1, rep = auto-repeat). */
-static void home_step(int dir, uint8_t rep, uint32_t now)
-{
-    if (c_active == 0U) {
-        if (!rep) ui_msg("No charger", COL_YELLOW, 2000U);
-        return;
-    }
     if (rep && s_rep_block) return;
-    /* Held for ~1.5 s (400 ms delay + 9 repeats at 125 ms): bigger steps.
-     * With the output on they stay small: 0.5 V / 0.1 A, else 1 V / 0.5 A. */
     uint8_t fast = (uint8_t)(s_rep_n > 9U);
-    uint8_t on = (uint8_t)(g_output_enabled || Ocp_RetryPending());
+    char t[FMT_SZ];
 
-    if (s_tgt_i && !s_pend) {
-        /* Current limit: always live, clamped to what the contract allows. */
-        uint32_t step = fast ? (on ? 100U : 500U) : 50U;
-        uint32_t mx = act_max_ma();
-        uint32_t cur = cur_ma(), n;
+    if (s_fld) {
+        uint32_t step = fast ? 500U : 50U;
+        uint32_t mx = max_at(e_mv), cur = e_ma(), n;
         if (dir > 0) {
             n = (cur / step + 1U) * step;
             if (n > mx) n = mx;
@@ -2368,65 +2402,36 @@ static void home_step(int dir, uint8_t rep, uint32_t now)
             if (n < 100U) n = 100U;
             if (n > cur) n = cur;
         }
-        if (n == cur) {             /* at the limit: don't move, chirp */
-            Buzzer_Warn();
-            s_rep_block = 1;
+        if (n != cur) {
+            e_lim = (n >= mx) ? 0U : n;
             return;
         }
-        live_touch(now, rep);
-        s_live_lim = (n >= mx) ? 0U : n;
-        return;
-    }
-
-    /* Output on, accelerated: the next 0.5 V step waits until the previous one
-     * has been sent and shows in the contract (about 2 V/s). Every request then
-     * stays a small step with the short protection window, instead of two
-     * steps merging into a 1 V jump that needs the long one. */
-    if (fast && on && !s_pend && (s_live_dirty || s_live_infl)) return;
-
-    uint32_t applied = cur_mv();
-    uint32_t base = s_pend ? s_pend_mv : applied;
-    uint8_t gap;
-    uint32_t n = v_step(base, dir, fast ? (on ? 500U : 1000U) : 100U, &gap);
-    if (n == base) {                /* end of everything the charger offers */
-        Buzzer_Warn();
-        s_rep_block = 1;
-        edge_msg(base, dir, 0);
-        return;
-    }
-    if (gap && rep) {               /* repeat stops at an edge: a fresh press crosses */
-        s_rep_block = 1;
-        if (gap == 2U) edge_msg(base, dir, n);
-        return;
-    }
-    if (s_pend) {
-        /* Stepping back through the present value: a repeat stops there */
-        if (rep && ((base < applied && n >= applied) || (base > applied && n <= applied))) {
-            n = applied;
-            s_rep_block = 1;
-        }
-        s_pend_mv = n;
-        s_pend_tick = now;
-        s_hint = 0;
-        if (n == applied) { s_pend = 0; s_ctx++; }   /* back where it was: nothing pending */
-    } else if (gap) {
-        /* Only a Fixed PDO has this voltage, or it lies across a gap: not
-         * sent until SELECT is held. */
-        s_pend = 1;
-        s_pend_mv = n;
-        s_pend_tick = now;
-        s_hint = 0;
-        s_ctx++;
+        fmt_ma(t, cur);
     } else {
-        live_touch(now, rep);
-        s_live_mv = n;
+        uint8_t gap;
+        uint32_t n = v_step(e_mv, dir, fast ? 1000U : 100U, &gap);
+        /* From one fixed voltage to the next a held key goes at 2 per second */
+        if (n != e_mv && gap && rep && (s_rep_n & 3U)) return;
+        if (n != e_mv) {
+            e_mv = n;
+            return;
+        }
+        fmt_mv(t, e_mv);
     }
+    /* End of what the charger offers: chirp, and wait for a fresh press */
+    Buzzer_Warn();
+    s_rep_block = 1;
+    snprintf(s_msg, sizeof(s_msg), "%s %s", (dir > 0) ? "max" : "min", t);
+    ui_msg(NULL, COL_YELLOW, 1500U);
 }
 
-/* LIST: hold on the highlighted row. */
+/* PDO / PRE: hold on the highlighted row. */
 static void list_use(void)
 {
     uint32_t cc = cur_lim();
+
+    edit_leave(NULL);
+    s_guard_tick = HAL_GetTick();
 
     if (list_cursor < PRESET_SLOTS) {
         if (Settings_PresetIsEmpty(list_cursor)) {
@@ -2456,7 +2461,7 @@ static void list_use(void)
     }
 
     uint8_t k = (uint8_t)(list_cursor - PRESET_SLOTS);
-    if (k >= l_n || l_pos[k] == c_active) return;      /* in use: nothing to do */
+    if (k >= l_n || l_pos[k] == c_active) return;      /* in use: just leave */
     uint8_t pos = l_pos[k];
     uint32_t pdo = c_pdo[pos - 1U];
     if (pdo_kind(pdo) == 0U) {
@@ -2476,76 +2481,163 @@ static void list_use(void)
     ui_msg("Not available on this charger", COL_YELLOW, 2500U);
 }
 
-/* Settings menu keys: tap = OK, hold = BACK. */
+/* Settings menu keys. */
 static void settings_key(ButtonEvent_t ev, int dir, uint8_t rep)
 {
     const MenuGroup *grp = &g_menu_groups[settings_group];
 
     if (settings_adjusting_flag) {
-        /* Numeric edit on a working copy: tap stores it (and re-arms the
-         * protection it belongs to), hold drops it. */
+        /* Changing a working copy: hold stores it (and re-arms the protection
+         * it belongs to), a tap drops it. */
         uint16_t mi = grp->items[settings_item];
         if (dir != 0) {
-            /* held for ~1.5 s: ten steps at a time (Ah / Wh limits, timer) */
-            s_edit_val = Settings_NumericStep(mi, s_edit_val, (s_rep_n > 9U) ? dir * 10 : dir);
-        } else if (ev == BTN_SEL_PRESS) {
-            Settings_SetNumericValue(mi, s_edit_val);
+            if (mi_is_bool(mi)) {
+                if (!rep) s_edit_val = !s_edit_val;
+            } else {    /* held for ~1.5 s: ten steps at a time (Ah / Wh limits, timer) */
+                s_edit_val = Settings_NumericStep(mi, s_edit_val, (s_rep_n > 9U) ? dir * 10 : dir);
+            }
+        } else if (ev == BTN_SEL_LONG) {
+            uint8_t changed = edit_dirty();
+            edit_leave(NULL);
+            if (!changed) return;
+            if (mi_is_bool(mi)) Menu_ToggleBool(mi);
+            else                Settings_SetNumericValue(mi, s_edit_val);
             if (mi == MI_OCP_LIMIT) axxpd_ocp_rearm();   /* min(user OCP, current limit) */
             if (mi == MI_OVP_LIMIT) OVP_SetThreshold(Settings_GetOvpMv());
-            settings_adjusting_flag = 0;
-        } else if (ev == BTN_SEL_LONG) {
-            settings_adjusting_flag = 0;
+            Buzzer_Confirm();
+            ui_msg("Saved", COL_GREEN, 1000U);
+        } else if (ev == BTN_SEL_PRESS) {
+            edit_leave(edit_dirty() ? "Not changed" : NULL);
         }
         return;
     }
 
+    if (dir != 0) {                         /* the last row is "Back" */
+        if (settings_level) cursor_move(&settings_item, (uint8_t)(grp->count + 1U), dir, rep);
+        else                cursor_move(&settings_group, (uint8_t)(g_menu_group_count + 1U), dir, rep);
+        return;
+    }
+    if (ev == BTN_SEL_LONG) {
+        ui_msg("Click SELECT", COL_YELLOW, 1500U);
+        return;
+    }
+    if (ev != BTN_SEL_PRESS) return;
+
     if (settings_level == 0U) {
-        if (dir != 0) {
-            cursor_move(&settings_group, g_menu_group_count, dir, rep);
-        } else if (ev == BTN_SEL_PRESS) {
+        if (settings_group >= g_menu_group_count) {
+            ui_goto(UI_SCREEN_SETTINGS);    /* back to browsing the screens */
+        } else {
             settings_level = 1;
             settings_item  = 0;
             s_set_scroll   = 0;
-        } else if (ev == BTN_SEL_LONG) {
-            s_in_settings = 0;              /* back to the SET screen */
         }
         return;
     }
-
-    if (dir != 0) {
-        cursor_move(&settings_item, grp->count, dir, rep);
-    } else if (ev == BTN_SEL_LONG) {
+    if (settings_item >= grp->count) {
         settings_level = 0;
-    } else if (ev == BTN_SEL_PRESS) {
-        uint16_t mi = grp->items[settings_item];
-        if (Menu_IsNumeric(mi)) {
-            s_edit_val = (int32_t)Settings_GetNumericValue(mi);
-            settings_adjusting_flag = 1;
-        } else if (mi == MI_LOAD_DEFAULT) {
-            dlg_open(DLG_DEFAULTS);
-        } else if (mi == MI_SAVE_REBOOT) {
-            dlg_open(DLG_REBOOT);
-        } else if (mi == MI_CLEAR_PRESETS) {
-            dlg_open(DLG_PRESETS);
-        } else if (mi == MI_LOCK_NOW) {
-            ui_abort_all();
-            ui_goto(UI_SCREEN_DASHBOARD);
-            ui_locked = 1;
-            ui_msg("Locked: hold - and + to unlock", COL_YELLOW, 3000U);
-        } else if (mi == MI_TOOL_CHARGER_INFO) {
-            tool_active = TOOL_CHARGER_INFO;
-            tool_scroll = 0;
-        } else if (mi == MI_TOOL_SELFTEST) {
-            dlg_open(DLG_SELFTEST);     /* it turns the output on: hold = YES */
-        } else if (mi == MI_VERSION) {
-            /* Read-only — value column shows FW only; a tap shows FW + HW */
-            snprintf(s_msg, sizeof(s_msg), "FW %s  HW rev %u",
-                     FW_Version(), (unsigned)get_hw_version());
-            ui_msg(NULL, COL_YELLOW, 3000U);
-        } else {
-            Menu_ToggleBool(mi);
-            s_set_dirty = 1;        /* repaint this row: its value changed */
+        return;
+    }
+
+    uint16_t mi = grp->items[settings_item];
+    if (Menu_IsNumeric(mi) || mi_is_bool(mi)) {
+        s_edit_val = mi_get(mi);
+        s_edit_tick = HAL_GetTick();
+        settings_adjusting_flag = 1;
+    } else if (mi == MI_LOAD_DEFAULT) {
+        dlg_open(DLG_DEFAULTS);
+    } else if (mi == MI_SAVE_REBOOT) {
+        dlg_open(DLG_REBOOT);
+    } else if (mi == MI_CLEAR_PRESETS) {
+        dlg_open(DLG_PRESETS);
+    } else if (mi == MI_LOCK_NOW) {
+        ui_abort_all();
+        ui_goto(UI_SCREEN_DASHBOARD);
+        ui_locked = 1;
+        ui_msg("Locked: hold - and + to unlock", COL_YELLOW, 3000U);
+    } else if (mi == MI_TOOL_CHARGER_INFO) {
+        tool_active = TOOL_CHARGER_INFO;
+        tool_scroll = 0;
+    } else if (mi == MI_TOOL_SELFTEST) {
+        dlg_open(DLG_SELFTEST);     /* it turns the output on: hold = YES */
+    } else if (mi == MI_VERSION) {
+        /* Read-only — value column shows FW only; a tap shows FW + HW */
+        snprintf(s_msg, sizeof(s_msg), "FW %s  HW rev %u",
+                 FW_Version(), (unsigned)get_hw_version());
+        ui_msg(NULL, COL_YELLOW, 3000U);
+    }
+}
+
+/* SELECT tap while browsing: enter the screen. */
+static void screen_enter(uint32_t now)
+{
+    switch (current_screen) {
+    case UI_SCREEN_ENERGY:
+        dlg_open(DLG_STATS);
+        return;
+    case UI_SCREEN_SETTINGS:
+        s_in_settings = 1;                  /* starts at the top of the group list */
+        s_set_scroll  = 0;
+        return;
+    case UI_SCREEN_DASHBOARD:
+    case UI_SCREEN_PDOS:
+        if (c_active == 0U || l_n == 0U) {
+            ui_msg("No charger", COL_YELLOW, 2000U);
+            return;
         }
+        s_fld = 0;
+        e_mv  = cur_mv();
+        e_lim = cur_lim();
+        list_cursor = list_seed();          /* the entry in use */
+        break;
+    case UI_SCREEN_PRESETS:
+        list_cursor = 0;
+        break;
+    default:                                /* GRP */
+        s_edit_val = mi_get(MI_GRAPH_WINDOW);
+        break;
+    }
+    s_edit = 1;
+    s_edit_tick = now;
+}
+
+/* Keys while changing something on DSH / PDO / GRP / PRE. */
+static void edit_key(ButtonEvent_t ev, int dir, uint8_t rep, uint32_t now)
+{
+    s_edit_tick = now;
+    if (ev == BTN_SEL_PRESS) {
+        if (current_screen == UI_SCREEN_DASHBOARD && !s_fld) s_fld = 1;    /* V, then A */
+        else edit_leave(edit_dirty() ? "Not changed" : NULL);
+        return;
+    }
+    switch (current_screen) {
+    case UI_SCREEN_DASHBOARD:
+        if (dir != 0) dsh_step(dir, rep);
+        else if (ev == BTN_SEL_LONG) { Buzzer_Confirm(); dsh_apply(now); }
+        break;
+    case UI_SCREEN_GRAPH:
+        if (dir != 0) {
+            s_edit_val = Settings_NumericStep(MI_GRAPH_WINDOW, s_edit_val, dir);
+        } else if (ev == BTN_SEL_LONG) {
+            uint8_t changed = edit_dirty();
+            edit_leave(NULL);
+            s_guard_tick = now;
+            Buzzer_Confirm();
+            if (!changed) break;
+            Settings_SetNumericValue(MI_GRAPH_WINDOW, s_edit_val);
+        }
+        break;
+    default:                                /* PDO, PRE */
+        if (dir != 0) {
+            /* A cursor move voids a SELECT that is already down: the hold must
+             * not act on a row other than the one it started on. */
+            uint8_t row = (uint8_t)(list_cursor - list_first()), was = row;
+            cursor_move(&row, list_count(), dir, rep);
+            list_cursor = (uint8_t)(list_first() + row);
+            if (row != was) s_ctx++;
+        } else if (ev == BTN_SEL_LONG) {
+            list_use();
+        }
+        break;
     }
 }
 
@@ -2553,7 +2645,7 @@ static void settings_key(ButtonEvent_t ev, int dir, uint8_t rep)
  *  the ON/OFF key, which main.c owns (output toggle; see UI_BlocksOutputOn).
  *
  *  Priority: fault overlay > autostart abort > lock > negotiating > confirm
- *  dialog > tool > settings menu > the screen.
+ *  dialog > tool > settings menu > changing > browsing the screens.
  *
  *  SELECT: a tap or hold only counts when nothing changed mode since the key
  *  went down, and not within 400 ms of an apply / cancel / acknowledge. The
@@ -2567,11 +2659,12 @@ void UI_HandleButton(ButtonEvent_t event)
 
     ui_sync();
 
+    /* Any SELECT may change what - and + act on: the chord snapshot is void */
+    if (event == BTN_SEL_DOWN || event == BTN_SEL_PRESS || event == BTN_SEL_LONG) s_undo_ok = 0;
     if (event == BTN_SEL_DOWN) {
         s_sel_ok   = (uint8_t)((now - s_guard_tick) >= 400U);
         s_sel_ctx  = s_ctx;
         s_sel_tick = now;
-        s_list_tick = now;              /* no LIST cursor re-seed under a hold */
         if (!s_neg) msg_dismiss();      /* show the bar (and the hold fill) again */
         return;
     }
@@ -2615,7 +2708,7 @@ void UI_HandleButton(ButtonEvent_t event)
     }
 
     /* Lock: - and + held 1 s toggles it (anything half-done is cancelled
-     * first; from the settings menu or a tool it goes back to HOME, and a
+     * first; from the settings menu or a tool it goes back to DSH, and a
      * running self-test is stopped). While locked every other key only shows
      * how to unlock. */
     if (event == BTN_CHORD_LOCK) {
@@ -2640,30 +2733,26 @@ void UI_HandleButton(ButtonEvent_t event)
     if (event == BTN_CHORD_BEGIN) {
         /* The first key of the chord already made one step: take it back —
          * but only that one step. The snapshot is good for the press it was
-         * taken at: not repeated, nothing of it sent, inside the chord window. */
+         * taken at: not repeated, inside the chord window. */
         if (s_undo_ok && s_rep_n == 0U && (now - s_undo.tick) < 400U) {
-            if (s_pend != s_undo.pend || list_cursor != s_undo.cursor) s_ctx++;
-            s_live = s_undo.live;
-            s_live_mv = s_undo.mv;
-            s_live_lim = s_undo.lim;
-            if (!s_live) s_live_dirty = 0;
-            s_pend = s_undo.pend;
-            s_pend_mv = s_undo.pend_mv;
+            if (list_cursor != s_undo.cursor || current_screen != s_undo.scr) s_ctx++;
+            current_screen = (UIScreen_t)s_undo.scr;
+            e_mv = s_undo.mv;
+            e_lim = s_undo.lim;
             s_edit_val = s_undo.edit;
             list_cursor = s_undo.cursor;
             settings_group = s_undo.group;
             settings_item = s_undo.item;
-            s_gw_dir = 0;
             s_msg_life = 0;
         }
         s_undo_ok = 0;
         return;
     }
     if (dir != 0 && !rep) {
-        s_undo.live = s_live;       s_undo.mv = s_live_mv;      s_undo.lim = s_live_lim;
-        s_undo.pend = s_pend;       s_undo.pend_mv = s_pend_mv;
+        s_undo.mv = e_mv;           s_undo.lim = e_lim;
         s_undo.edit = s_edit_val;   s_undo.cursor = list_cursor;
         s_undo.group = settings_group; s_undo.item = settings_item;
+        s_undo.scr = (uint8_t)current_screen;
         s_undo.tick = now;
         s_undo_ok = 1;
     }
@@ -2677,94 +2766,35 @@ void UI_HandleButton(ButtonEvent_t event)
         return;
     }
 
-    /* Tool screen — - and + scroll, hold = back */
+    /* Tool screen — - and + scroll, tap = back (stops a running self-test) */
     if (tool_active != TOOL_NONE) {
         if (dir != 0) {
             if (dir > 0) tool_scroll++;
             else if (tool_scroll > 0) tool_scroll--;
             tool_drawn = 0;
-        } else if (event == BTN_SEL_LONG) {
+        } else if (event == BTN_SEL_PRESS) {
             tool_close();
         }
         return;
     }
 
     if (s_in_settings) {
+        s_edit_tick = now;
         settings_key(event, dir, rep);
         return;
     }
+    if (s_edit) {
+        edit_key(event, dir, rep, now);
+        return;
+    }
 
-    switch (current_screen) {
-    case UI_SCREEN_DASHBOARD:
-        if (dir != 0) {
-            home_step(dir, rep, now);
-        } else if (event == BTN_SEL_PRESS) {
-            if (!s_pend) {
-                ui_goto(UI_SCREEN_LIST);
-            } else if (s_hint) {
-                pend_cancel("Cancelled", 1500U);     /* second tap within 2 s */
-            } else {
-                /* First tap while pending does NOT cancel (a first-time user
-                 * taps to confirm): show the hint and nudge the hold cell. */
-                s_hint = 1;
-                s_hint_tick = s_pend_tick = now;
-            }
-        } else if (event == BTN_SEL_LONG) {
-            if (s_pend) {
-                const VRange_t *r = rng_for(s_pend_mv);
-                uint8_t fp = fix_pos(s_pend_mv);
-                if (r == NULL && fp == 0U) pend_cancel("Cancelled", 1500U);
-                else ui_request(s_pend_mv, cur_lim(), fp, r, 0);
-                Buzzer_Confirm();
-            } else {
-                s_tgt_i ^= 1U;          /* - and + now change the other SET value */
-            }
-        }
-        break;
-
-    case UI_SCREEN_LIST:
-        s_list_tick = now;
-        if (dir != 0) {
-            /* A cursor move voids a SELECT that is already down: the hold must
-             * not act on a row other than the one it started on. */
-            uint8_t was = list_cursor;
-            cursor_move(&list_cursor, list_total(), dir, rep);
-            if (list_cursor != was) s_ctx++;
-        } else if (event == BTN_SEL_PRESS) {
-            ui_goto(UI_SCREEN_GRAPH);
-        } else if (event == BTN_SEL_LONG) {
-            list_use();
-        }
-        break;
-
-    case UI_SCREEN_GRAPH:
-        if (dir != 0 && !rep) {
-            s_gw_dir = (int8_t)dir;     /* applied by UI_Update after the chord window */
-            s_gw_tick = now;
-        } else if (event == BTN_SEL_PRESS) {
-            ui_goto(UI_SCREEN_STATS);
-        }
-        break;
-
-    case UI_SCREEN_STATS:
-        if (event == BTN_SEL_PRESS)      ui_goto(UI_SCREEN_SETTINGS);
-        else if (event == BTN_SEL_LONG)  dlg_open(DLG_STATS);
-        break;
-
-    case UI_SCREEN_SETTINGS:
-        if (event == BTN_SEL_PRESS) {
-            ui_goto(UI_SCREEN_DASHBOARD);
-        } else if (event == BTN_SEL_LONG) {
-            s_in_settings  = 1;         /* always enter at the top-level group list */
-            settings_level = 0;
-            settings_group = 0;
-            settings_item  = 0;
-            s_set_scroll   = 0;
-        }
-        break;
-
-    default:
-        break;
+    /* Browsing: - and + go through the screens (wrapping, no auto-repeat) */
+    if (dir != 0) {
+        if (!rep) ui_goto((UIScreen_t)(((int)current_screen + dir + (int)UI_SCREEN_COUNT) % (int)UI_SCREEN_COUNT));
+    } else if (event == BTN_SEL_PRESS) {
+        screen_enter(now);
+    } else if (event == BTN_SEL_LONG) {
+        ui_msg("Click SELECT to enter", COL_YELLOW, 1500U);
     }
 }
 
@@ -2773,18 +2803,18 @@ void UI_SetLocked(uint8_t locked) { ui_locked = locked; }
 uint8_t UI_IsLocked(void) { return ui_locked; }
 
 /** Asked by main.c before the ON/OFF key turns the output ON. Returns 1 when
- *  that must be refused: a pending change has to be applied or cancelled
+ *  that must be refused: a voltage being chosen has to be applied or left
  *  first, and nothing is switched on while a request is unsent, in flight or
  *  being negotiated — the voltage on screen is not on the terminals yet.
  *  (OFF always works.) */
 uint8_t UI_BlocksOutputOn(void)
 {
     if (s_neg) return 1;                /* the bar already says "Negotiating..." */
-    if (s_live_dirty || s_live_infl || s_block) {
+    if (s_live_dirty || s_live_infl || s_block) {     /* being sent */
         ui_msg("Wait - adjusting", COL_YELLOW, 1500U);
         return 1;
     }
-    if (s_pend && !ui_locked) {
+    if (s_edit && current_screen == UI_SCREEN_DASHBOARD && dsh_changed()) {
         ui_msg("Apply or cancel first", COL_YELLOW, 2000U);
         return 1;
     }
@@ -2803,7 +2833,7 @@ void UI_NoteRequest(void)
  *  and no boot autostart now. Pure query, no side effects. */
 uint8_t UI_Busy(void)
 {
-    return (uint8_t)(s_pend || s_neg || s_live_dirty || s_live_infl || s_block || Buttons_AnyDown());
+    return (uint8_t)((s_edit && current_screen == UI_SCREEN_DASHBOARD) || s_neg || s_live_dirty || s_live_infl || s_block || Buttons_AnyDown());
 }
 
 /** Tool state-machine tick — call from the main loop every iteration.

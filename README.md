@@ -22,7 +22,7 @@ An assembled unit is available through [Crowd Supply](https://www.crowdsupply.co
 - USB-CDC command interface (SCPI + shortcuts) and 20 Hz CSV telemetry.
 - Browser-based WebSerial dashboard — live readout, chart and CSV recording, zero install.
 - Programmable presets (5 slots) and voltage sequencing, stored in flash.
-- Energy tracking (INA228 Wh/Ah accumulators) and PPS-based constant-current mode.
+- Energy tracking (INA228 Wh/Ah accumulators) and an adjustable current trip limit (also sent to the charger in PPS).
 - CNC aluminium enclosure with magnetic mount; dual XT30 + 4 mm banana outputs.
 
 ## Specifications
@@ -44,7 +44,7 @@ An assembled unit is available through [Crowd Supply](https://www.crowdsupply.co
 
 Plug a USB-C PD charger into AxxPD. After the splash screen, the **boot PDO selector** lists the voltages your charger supports — use **UP/DOWN** to pick one and **SELECT** to confirm (or wait 10 s for a safe auto-select of ≤ 20 V). The **Dashboard** then shows live V/I/W.
 
-The four buttons are **−** and **+** (change what the screen shows, hold to repeat), **SELECT** (tap: next screen; hold: the action named above the key in the bottom bar) and **ON/OFF** (output on/off; long: always off). The output starts **OFF**; the status bar turns green when it is live. See [User Interface](#user-interface) below.
+The four buttons are **−** and **+** (previous/next screen, or change the value you are setting), **SELECT** (click: go in or cancel; hold: confirm) and **ON/OFF** (output on/off; long: always off). The output starts **OFF**; the status bar turns green when it is live. See [User Interface](#user-interface) below.
 
 To control it from a PC, connect a USB-C data cable and open [the dashboard](./Tools/AxxPD_Dashboard.html) in Chrome or Edge 89+ (WebSerial required), or use any serial terminal at 115200 baud and type `help`.
 
@@ -71,28 +71,29 @@ The LTC4368 hot-swap controller drives back-to-back MOSFETs; the COMP1/DAC backu
 ## User Interface
 
 One rule set on every screen:
-- **−/+** change what the screen shows. They never change screen.
-- **SELECT tap** goes to the next screen.
-- **SELECT hold** does what the bottom bar names in the cell above the key, for example `hold: USE 20.0V`. The cell fills while you hold.
-- **ON/OFF** only ever switches the output.
 
-Five screens, cycled with a SELECT tap:
+| | − / + | SELECT click | SELECT hold |
+|---|---|---|---|
+| **Browsing** (grey tab bar) | Previous / next screen | Enter the screen | — |
+| **Changing something** (yellow bar) | Change the value or move the cursor | Cancel, nothing changed | Confirm |
 
-1. **HOME** — large V/I/W readout with CC/CV indication.
-   - −/+ change the set voltage; hold SELECT to switch −/+ to the current limit (LIM).
-   - Small steps inside the charger's PPS/AVS range apply **live**, like on a bench supply.
-   - A jump that needs another PDO becomes a **pending** change (yellow box and yellow bar, "NOT SENT"). Hold SELECT to apply it; if the output is on, it turns off first.
-   - Tap SELECT twice, or wait 10 s, to cancel a pending change.
-2. **LIST** — presets and the charger's PDOs in one list. −/+ move the cursor; hold SELECT to USE an entry, or to SAVE the present V/I into an empty preset slot.
-3. **GRAPH** — rolling V/I plot, one sample per pixel for smooth scrolling.
-   - −/+ select the 5/10/30/60 s window.
-   - Optional **autoscale current** (Settings > Display) zooms the current axis to 2× the load current, sampled 1 s after output-on, instead of the charger's maximum, so small loads stay readable.
-4. **STATS** — session runtime, Wh/Ah, plus average and peak I/P. Hold SELECT to reset, then hold again to confirm.
-5. **SET** — preview of the main settings; hold SELECT to open **Settings** (Mode, Display, Sound, Protection, Tools, Calibration, System). Inside Settings, tap = OK and hold = BACK.
+The yellow bar always says what a click and a hold will do, and fills while you hold. Nothing is sent to the charger or saved before the hold. After 10 s without a key press, the change is cancelled. **ON/OFF** only ever switches the output.
+
+Six screens:
+
+1. **DSH** — large V/I/W readout with CC/CV indication. SELECT edits the voltage, SELECT again the current, SELECT once more cancels; a hold applies both.
+   - **LIM** is a trip limit: the output switches off at about 1.15× the value. In PPS the value is also sent to the charger, and some chargers then limit the current themselves. AxxPD has no regulator of its own, so it cannot hold a short at the limit.
+   - Inside the charger's PPS/AVS range the output stays on and moves to the new voltage in small steps, about 2 V per second.
+   - Any other voltage turns the output off first. "Output goes OFF" warns you before you confirm.
+2. **PDO** — what the charger offers, including EPR and AVS. A green bar marks the entry in use.
+3. **GRP** — rolling V/I plot, one sample per pixel for smooth scrolling, with a 5/10/30/60 s window. All four record in the background, so −/+ previews each one at once. Optional **autoscale current** (Settings > Display) zooms the current axis to 2× the load current, sampled 1 s after output-on, instead of the charger's maximum, so small loads stay readable.
+4. **PRE** — five presets. Hold to use one, or to save the present V/I into an empty slot.
+5. **NRG** — session runtime, Wh/Ah, plus average and peak I/P. SELECT, then hold, resets them.
+6. **SET** — Settings (Mode, Display, Sound, Protection, Tools, Calibration, System). SELECT opens a group or a setting, −/+ change it, a hold saves it. "Back" is the last row of each list (press − on the first row to jump there).
 
 **Lock:** hold **−** and **+** together for 1 s, or use Settings > "Lock keys now". While locked, any key shows how to unlock, and ON/OFF can still turn the output off.
 
-Destructive actions (Load defaults, Save & reboot, Clear presets, Stats reset, Self-test) ask for confirmation: tap = No, hold = Yes.
+Destructive actions (Load defaults, Save & reboot, Clear presets, counter reset, Self-test) ask for confirmation: click = No, hold = Yes.
 
 Defaults: output OFF at boot, OCP 5.5 A, OVP 55 V, 3-retry, 10 s graph window. Settings persist in the last 2 KB flash page (magic + CRC).
 
