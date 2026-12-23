@@ -449,6 +449,8 @@ static int split_path(char* path, char* parts[6], bool* is_query) {
 // ("0x10" = 16), exponents ("1e1"), "inf"/"nan", and anything after the unit
 // letter was ignored ("5Volts"). The number is now checked to be
 // [+]digits[.digits] and nothing may follow the unit.
+// Parsed here instead of with strtof(), which cost ~5 KB of flash. Same result
+// as strtof() while the digits form a number below 2^24 (e.g. 16777.215).
 // [FIX 2026-11-27] C1: bare_milli_above > 0 makes a BARE number (no unit)
 // larger than that many base units read as milli-units — for settings whose
 // query answers in mV/mA (:CONF:OCP? -> 3000, so ":CONF:OCP 3000" = 3 A).
@@ -458,13 +460,26 @@ static bool parse_numeric_unit(const char* s, char base_letter /*'V' or 'A'*/,
     const char* p = s;
     if (*p == '+') p++;
     bool digits = false, dot = false;
+    uint32_t mant = 0;      // all digits so far, without the decimal point
+    float div = 1.0f;       // 10^(decimals in mant), exact up to 10^10
     for (;; p++) {
-        if (*p >= '0' && *p <= '9') digits = true;
+        if (*p >= '0' && *p <= '9') {
+            digits = true;
+            if (dot && div >= 1e9f) continue;   // decimals too small to matter
+            if (mant >= 100000000U) {
+                // 9 digits is past float precision: skip further decimals.
+                // More whole digits are over the 1e6 limit in any unit.
+                if (!dot) return false;
+                continue;
+            }
+            mant = mant * 10U + static_cast<uint32_t>(*p - '0');
+            if (dot) div *= 10.0f;
+        }
         else if (*p == '.' && !dot) dot = true;
         else break;
     }
     if (!digits) return false;
-    float val = strtof(s, nullptr);
+    float val = static_cast<float>(mant) / div;
     const char* end = p;
     while (*end == ' ' || *end == '\t') end++;
     float scale = 1000.0f;  // default: treat bare number as base unit (V or A) -> mV / mA
@@ -478,10 +493,8 @@ static bool parse_numeric_unit(const char* s, char base_letter /*'V' or 'A'*/,
         scale = 1.0f;
     }
     float scaled = val * scale;
-    /* Inverted comparison so NaN/inf fail: "set nanV" parses to NaN via
-     * strtof, and NaN compares false against any bound, so the old
-     * (scaled < 0 || scaled > 1e6) check let it through to an undefined
-     * uint32_t cast that was used directly as a voltage target. */
+    /* Inverted comparison so a NaN could never reach the uint32_t cast that
+     * is used directly as a voltage target. */
     if (!(scaled >= 0.0f && scaled <= 1e6f)) return false;
     *out_milli = static_cast<uint32_t>(scaled + 0.5f);
     return true;

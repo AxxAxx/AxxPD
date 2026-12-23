@@ -970,7 +970,7 @@ int main(void)
       /* y=13 vertically centers the logo + "Connecting..." block:
        * 120px logo + 8px gap + 18px text = 146px in a 172px screen.
        * boot_selector.c's draw_connecting() derives its y from this. */
-      LCD_DrawImage(97, 13, (UG_BMP*)&splash_logo);
+      SplashLogo_Draw(97, 13);
   }
 
   /* PD stack already initialized in Phase 1+2 above */

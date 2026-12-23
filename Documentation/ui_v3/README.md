@@ -48,7 +48,7 @@ An independent design review followed.
 - **Firmware-own retries vs. the re-pin.** The UI skips its re-pin if any other trigger happened since its own request. That is intended for the CLI; not verified for the firmware's own boot-PDO and EPR retries.
 - **Message overlap.** "Wait - adjusting" can overwrite a "Rejected" message pressed within 500 ms. Cosmetic.
 - **GRAPH lag.** A −/+ press on GRAPH acts after 0.4 s, so a lock chord never wipes the trace.
-- **Flash headroom.** The app is 94.3 % of its 230 KB region; the CI gate fails above 95 %.
+- **Flash headroom.** The app is 81 % of its 230 KB region (2026-12-23); the CI gate fails above 95 %.
 - **Command reference.** It does not describe the front panel (README does).
 
 ## Bench test plan (do in this order)

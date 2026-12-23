@@ -126,7 +126,7 @@ private:
     volatile uint32_t rx_ordset_ = 0;   // last forwarded ordered set (debug only)
 
     // TX buffer (DMA source, persists until TX complete)
-    uint8_t tx_buf_[30] __attribute__((aligned(4)));
+    uint8_t tx_buf_[30] __attribute__((aligned(4))) = {};
 
     // TX state
     volatile bool tx_done_ = false;
@@ -158,7 +158,7 @@ private:
     volatile bool cable_goodcrc_tx_pending_ = false;
     volatile bool cable_response_tx_pending_ = false;
     volatile bool cable_emu_disabled_ = true;   // optimistic: assume real e-marker
-    uint8_t cable_tx_buf_[30] __attribute__((aligned(4)));
+    uint8_t cable_tx_buf_[30] __attribute__((aligned(4))) = {};
     uint16_t cable_tx_size_ = 0;
 
     // Deferred SOP' handling: when a SOP' Discover_Identity arrives while TX
@@ -166,7 +166,7 @@ private:
     // of being silently dropped.  Serviced from irq_handle_txmsgsent() once
     // the current TX completes.
     volatile bool sop1_deferred_pending_ = false;
-    uint8_t  sop1_deferred_buf_[30] __attribute__((aligned(4)));
+    uint8_t  sop1_deferred_buf_[30] __attribute__((aligned(4))) = {};
     uint16_t sop1_deferred_size_ = 0;
     uint16_t sop1_deferred_hdr_ = 0;
 

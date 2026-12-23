@@ -73,7 +73,9 @@ All work is on the single branch `main` since 2026-12-23. Built on `fixes-and-ui
 - **Button events.** The extended events are opt-in (`Buttons_SetExtended`), so the boot selector keeps the old events and timing.
 - **Simulator.** `Tools/ui_sim/run_sim.sh` compiles the REAL ui/buttons/settings/menu code on the host (gcc + Pillow) against faked HAL/PD/main.c: 56/56 checks, screenshots, a 60000-step fuzz. `run_sim.sh fix3` runs the 23 review-regression checks. Re-run after any UI change. It does not cover protection timing or real PD.
 
-**Size.** App 222052 B = 94.3 % of the region, close to the 95 % gate.
+**Size.** App 192076 B = 81 % of the region since 2026-12-23 (was 94 %).
+- The splash logo is stored packed: edit `Firmware/tools/splash_logo.png`, then run `python Firmware/tools/pack_splash.py`. Never edit `splash_logo.c` by hand.
+- Do not call `strtof`/`strtod`/`atof`/`sscanf`: they pull ~5 KB of newlib in. The CLI uses `parse_numeric_unit()`.
 
 **NEXT STEP when resuming:** build (`make -j8 all`, zero warnings expected), flash at 5 V SPR with the output OFF (never in EPR), then work through the bench plan in `Documentation/ui_v3/README.md`. When it passes: merge into `main`, then push only when Axel asks.
 
